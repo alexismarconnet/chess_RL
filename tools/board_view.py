@@ -42,6 +42,7 @@ class BoardView:
 
         self.selected_sq = None
         self.legal_destinations = []
+        self._promotion_open = False
         self.raw_images = {}
         self.loaded_photos = {}
         self._load_piece_images()
@@ -155,7 +156,7 @@ class BoardView:
     # Interaction
     # ------------------------------------------------------------------
     def _on_canvas_click(self, event):
-        if not self.can_human_play():
+        if self._promotion_open or not self.can_human_play():
             return
         cell, start_x, start_y = self._geometry()
         if not (start_x <= event.x < start_x + cell * 8 and start_y <= event.y < start_y + cell * 8):
@@ -200,8 +201,24 @@ class BoardView:
             tk.Button(dialog, text=label, width=14, command=pick).pack(padx=20, pady=2)
         tk.Frame(dialog, height=10).pack()
 
-        dialog.grab_set()
+        # La fenêtre doit être affichée avant de la rendre modale : sinon grab_set lève
+        # "grab failed: window not viewable" (fréquent sous WSLg, où l'affichage est asynchrone).
+        # On réessaie sans bloquer (wait_visibility pourrait attendre indéfiniment) ; en attendant,
+        # _promotion_open empêche les clics sur l'échiquier.
+        def try_grab(attempts_left=20):
+            if not dialog.winfo_exists():
+                return
+            try:
+                dialog.grab_set()
+                dialog.focus_set()
+            except tk.TclError:
+                if attempts_left > 0:
+                    dialog.after(50, try_grab, attempts_left - 1)
+
+        self._promotion_open = True
+        try_grab()
         self.root.wait_window(dialog)
+        self._promotion_open = False
         return choice["piece"]
 
     def play_move(self, move: chess.Move):
