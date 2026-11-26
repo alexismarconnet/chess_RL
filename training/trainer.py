@@ -1,129 +1,107 @@
+import math
+import random
 import torch
-import torch.nn as nn
 import torch.optim as optim
-import torch.nn.functional as F
-import numpy as np
 import chess
-from environment import ChessEnvironment
-from environment.board_encoder import move_to_action
-from agent import BaseChessAgent
+from environment import ChessEnvironment, material_diff_pawns
+from agent.mcts_agent import MCTSAgent
 from training.replay_buffer import ReplayBuffer
+from training.losses import compute_losses
+
 
 class Trainer:
     """
-    Gestionnaire d'entraînement effectuant la rétropropagation (descente de gradient)
-    et la génération de parties autonomes (self-play) AlphaZero.
+    Gestionnaire d'entraînement AlphaZero : génération de parties (self-play MCTS)
+    et descente de gradient sur les cibles (pi, z).
     """
-    def __init__(self, agent: BaseChessAgent, lr: float = 1e-3, gamma: float = 0.99):
+    def __init__(self, agent: MCTSAgent, lr: float = 1e-3, weight_decay: float = 1e-4):
         self.agent = agent
-        self.gamma = gamma
-        self.optimizer = optim.AdamW(self.agent.model.parameters(), lr=lr, weight_decay=1e-4)
+        self.optimizer = optim.AdamW(self.agent.net.parameters(), lr=lr, weight_decay=weight_decay)
 
-    def train_step(self, buffer: ReplayBuffer, batch_size: int = 64):
+    def train_step(self, buffer: ReplayBuffer, batch_size: int = 256):
         """
-        Effectue une mise à jour des poids du réseau par descente de gradient (AlphaZero style) :
-        - Policy Loss : Cross-Entropy entre les probabilités MCTS pi et les logits du réseau.
-        - Value Loss : MSE entre la valeur prédite et le résultat final de la partie z.
+        Une mise à jour des poids : perte Policy (cross-entropy vs pi MCTS) + perte Value (MSE vs z).
+        Renvoie (policy_loss, value_loss), ou (0.0, 0.0) si le buffer est trop petit.
         """
         if len(buffer) < batch_size:
             return 0.0, 0.0
 
-        self.agent.model.train()
+        net = self.agent.net
+        net.train()
         states, target_policies, target_values = buffer.sample(batch_size, self.agent.device)
 
-        # 1. Prédictions actuelles du réseau
-        policy_logits, values = self.agent.model(states)
-
-        # 2. Calcul des pertes
-        value_loss = F.mse_loss(values, target_values)
-        log_probs = F.log_softmax(policy_logits, dim=-1)
-        policy_loss = -(target_policies * log_probs).sum(dim=-1).mean()
-
+        policy_loss, value_loss, _ = compute_losses(self.agent.model, states, target_policies, target_values)
         total_loss = policy_loss + value_loss
 
-        # 3. Rétropropagation
         self.optimizer.zero_grad()
         total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.agent.model.parameters(), max_norm=1.0)
+        torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=1.0)
         self.optimizer.step()
 
-        self.agent.model.eval()
-
+        net.eval()
         return policy_loss.item(), value_loss.item()
 
-    def play_self_game(self, env: ChessEnvironment, buffer: ReplayBuffer, max_steps: int = 150):
+    def play_self_game(self, env: ChessEnvironment, buffer: ReplayBuffer, max_steps: int = 250,
+                       temperature_moves: int = 30, random_opening=(2, 4)):
         """
-        Simule une partie d'auto-apprentissage (self-play) AlphaZero.
-        Commence par des coups d'ouverture aléatoires (AlphaZero style) pour diversifier les positions,
-        puis enregistre chaque état et la distribution des probabilités MCTS pi.
+        Joue une partie de self-play et ajoute ses positions au buffer.
+        - Ouverture : entre random_opening[0] et random_opening[1] coups légaux aléatoires (non stockés).
+        - Puis MCTS avec bruit de Dirichlet ; température 1.0 pendant `temperature_moves` coups, puis 0.
+        - Cible z du point de vue du joueur au trait : ±1 en cas de mat, 0.0 pour une nulle.
+          Pour une partie tronquée (max_steps) : 0.0, ou tanh(0.2 * différence de matériel en pions)
+          si `env.use_material_rewards` est activé (seule forme de reward shaping utilisée).
+        Renvoie (nombre de coups MCTS joués, résultat, nombre de positions ajoutées).
         """
         state = env.reset()
         done = False
+        info = {}
 
-        # Phase d'ouverture aléatoire (2 à 4 coups légaux aléatoires)
-        num_random_moves = np.random.randint(2, 5)
-        for _ in range(num_random_moves):
-            if env.board.is_game_over():
-                break
+        for _ in range(random.randint(*random_opening)):
             legal_moves = env.get_legal_moves()
             if not legal_moves:
                 break
-            rand_move = np.random.choice(legal_moves)
-            state, _, done, _ = env.step(rand_move)
+            state, _, done, info = env.step(random.choice(legal_moves))
             if done:
                 break
 
         steps = 0
-        total_reward = 0.0
         game_history = []
 
         while not done and steps < max_steps:
-            temperature = 1.0 if steps < 30 else 0.0
-            if hasattr(self.agent, 'get_action_and_policy'):
-                move, policy = self.agent.get_action_and_policy(env.board, temperature=temperature, add_noise=True)
-            else:
-                move = self.agent.select_action(env.board)
-                policy = np.zeros(4288, dtype=np.float32)
-                if move:
-                    policy[move_to_action(move)] = 1.0
-
+            temperature = 1.0 if steps < temperature_moves else 0.0
+            move, policy = self.agent.get_action_and_policy(env.board, temperature=temperature, add_noise=True)
             if move is None:
                 break
 
-            turn = env.board.turn
-            state_tensor = state
-
-            next_state, reward, done, info = env.step(move)
-            capture_reward = reward if getattr(env, 'use_material_rewards', False) else 0.0
-
-            game_history.append((state_tensor, policy, turn, capture_reward))
-
-            state = next_state
-            total_reward += reward
+            game_history.append((state, policy, env.board.turn))
+            state, _, done, info = env.step(move)
             steps += 1
 
-        result = info.get("result", "max_steps") if done else "max_steps"
+        result = info.get("result", "draw") if done else "max_steps"
         winner = None
         if result == "white_win":
             winner = chess.WHITE
         elif result == "black_win":
             winner = chess.BLACK
 
-        # Attribuer la valeur z du point de vue de chaque joueur à chaque tour
-        n_steps = len(game_history)
         final_board = env.board
-
-        for i in range(n_steps):
-            st, pol, turn, _ = game_history[i]
+        for st, pol, turn in game_history:
             if winner is not None:
                 z = 1.0 if winner == turn else -1.0
+            elif result == "max_steps" and env.use_material_rewards:
+                # Partie coupée : issue inconnue -> estimation par le matériel.
+                # Une nulle réellement survenue reste à 0 (sinon répéter avec du matériel
+                # d'avance serait récompensé, ce qui encourage les répétitions).
+                z = math.tanh(0.2 * material_diff_pawns(final_board, turn))
             else:
-                mat_balance = env._get_material_balance(final_board)
-                z = mat_balance if turn == chess.WHITE else -mat_balance
-                step_penalty = 0.0001
-                z -= step_penalty
-
-            z = float(np.clip(z, -1.0, 1.0))
+                z = 0.0
             buffer.push(st, pol, z)
 
-        return steps, total_reward, result
+        return steps, result, len(game_history)
+
+    # Sauvegarde / reprise de l'état de l'optimiseur
+    def state_dict(self) -> dict:
+        return self.optimizer.state_dict()
+
+    def load_state_dict(self, state: dict):
+        self.optimizer.load_state_dict(state)

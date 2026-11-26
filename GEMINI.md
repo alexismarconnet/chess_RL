@@ -1,34 +1,32 @@
 # GEMINI.md - Guide pour les Agents / Développeurs sur chess_RL
 
 ## 🎯 Vue d'ensemble du Projet
-Projet d'Apprentissage par Renforcement (RL) pour les échecs (inspiré d'AlphaZero) basé sur `python-chess`, `PyTorch` et `numpy`.
+Projet d'Apprentissage par Renforcement (RL) pour les échecs (inspiré d'AlphaZero), basé sur `chess` (python-chess), `PyTorch` et `numpy`. Voir `README.md` pour l'utilisation.
 
 ## 📂 Architecture du Codebase
-- `agent/` : Logique de décision (Greedy, Epsilon-Greedy, UCB, MCTS).
-- `environment/` : Règles du jeu (`chess_env.py`) et encodage tenseur/action (`board_encoder.py`).
-- `models/` : Réseau de neurones ResNet (`ChessNet` dans `models/network.py`).
-- `training/` : Boucle d'entraînement, pertes Policy/Value et Self-Play (`trainer.py`, `replay_buffer.py`).
-- `tools/` : Interface graphique Tkinter (`play_gui.py`).
-- `tests/` : Tests unitaires (`test_env.py`, `test_agents.py`).
+- `agent/` : décision (Random, Greedy, ε-Greedy, UCB heuristique, MCTS).
+- `environment/` : règles (`chess_env.py`), encodage tenseur/action (`board_encoder.py`).
+- `models/` : ResNet `ChessNet`, `save_weights` / `load_weights`.
+- `training/` : self-play (`trainer.py`), pertes (`losses.py`), replay buffer (`replay_buffer.py`).
+- `tools/` : interface Tkinter (`board_view.py`, `play_gui.py`).
+- Scripts : `train.py`, `train_supervised.py`, `evaluate.py`, `play_agent.py` (`play.py` = alias).
 
 ## ⚙️ Conventions et Règles de Développement
-1. **Gestion des Tenseurs et Appareils (Device)** : Toujours transmettre et utiliser `self.device` (`cuda` ou `cpu`) lors de la création de tenseurs dans les agents et réseaux.
-2. **Masquage des coups illégaux** : Toujours appliquer `get_legal_action_mask` lors de l'évaluation par le réseau de neurones pour éviter les actions illégales.
-3. **Espace d'Actions** : L'espace de sortie du réseau est de taille fixe (4288 actions) géré par `board_encoder.py`. Ne pas modifier les fonctions d'encodage/décodage sans valider la cohérence.
-4. **Température MCTS** : `MCTSAgent` gère la température (`temperature`) pour l'échantillonnage des coups (température=0.0 pour un choix déterministe, température>0.0 pour un échantillonnage stochastique basé sur les visites $N(s, a)^{1/T}$).
-5. **Typage et Docstrings** : Maintenir le typage Python (`chess.Board`, `chess.Move`, `float`, etc.) et documenter les méthodes clés.
+1. **Tailles** : `NUM_PLANES` (17) et `NUM_ACTIONS` (4288) sont définis UNIQUEMENT dans `environment/board_encoder.py`. Ne jamais les coder en dur ailleurs.
+2. **Encodage des actions** : passer par `move_to_action`, `legal_action_map` et `action_to_move` (qui renvoie `None` si l'action est inconnue). Toute modification doit garder `tests/test_encoder.py` vert.
+3. **Signes des valeurs** :
+   - sortie Value du réseau et cible `z` : point de vue du **joueur au trait** ;
+   - `MCTSNode.value_sum` : point de vue du joueur **qui a joué `node.move`** (la valeur du réseau est donc inversée à la feuille) ;
+   - récompense de `ChessEnvironment.step` : point de vue du joueur **qui vient de jouer**.
+4. **Réseau** : `agent.net` est le module d'origine (paramètres, `save`/`load`, `train()`/`eval()`) ; `agent.model` est l'appelable d'inférence (compilé seulement avec `compile_model=True`). Toujours sauvegarder ou charger via `save_weights` / `load_weights` (gestion du préfixe `_orig_mod.` et des checkpoints complets).
+5. **Fins de partie** : toujours passer par `environment.chess_env.get_outcome` (environnement ET MCTS). Ne jamais utiliser `outcome(claim_draw=True)` : python-chess y déclare nulle dès qu'une répétition est seulement *possible* au coup suivant.
+6. **Masquage** : n'appliquer softmax ou argmax que sur les coups légaux.
+7. **Typage et docstrings** : garder les annotations et documenter les méthodes clés.
 
 ## 🚀 Commandes Utiles
-- **Entraîner l'agent (MCTS)** :
-  ```bash
-  python train.py --agent_type mcts --num_games 50 --num_simulations 30
-  ```
-- **Jouer contre l'agent (GUI)** :
-  ```bash
-  python play.py --mode gui
-  ```
-- **Lancer les tests** :
-  ```bash
-  python tests/test_agents.py
-  python tests/test_env.py
-  ```
+```bash
+python train.py --num_games 50 --num_simulations 30
+python evaluate.py --model_a saved_models/chess_agent.pt --games 10
+python play_agent.py
+python -m pytest
+```

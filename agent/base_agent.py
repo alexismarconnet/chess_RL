@@ -1,82 +1,98 @@
 import os
+import random
 import torch
 import numpy as np
 import chess
-from models import ChessNet
-from environment.board_encoder import board_to_tensor, get_legal_action_mask, action_to_move
+from models import ChessNet, save_weights, load_weights
+from environment.board_encoder import board_to_tensor, legal_action_map
+
 
 class BaseChessAgent:
     """
     Classe de base pour les agents d'échecs RL.
     Gère le réseau de neurones, l'encodage et le masquage des coups illégaux.
+
+    - `self.net`   : le module PyTorch d'origine (paramètres, save/load, train/eval).
+    - `self.model` : l'appelable utilisé pour l'inférence (= `self.net`, ou sa version
+                     `torch.compile` si `compile_model=True`).
     """
-    def __init__(self, model: ChessNet = None, device: str = None):
+    def __init__(self, model: torch.nn.Module = None, device: str = None, compile_model: bool = False):
         if device is None:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = torch.device(device)
 
-        self.model = model if model is not None else ChessNet().to(self.device)
-        try:
-            self.model = torch.compile(self.model)
-        except Exception:
-            pass
-        self.model.eval()
+        self.net = (model if model is not None else ChessNet()).to(self.device)
+        self.net.eval()
+        # torch.compile est paresseux : les éventuelles erreurs apparaissent au premier forward,
+        # d'où l'activation explicite (désactivée par défaut).
+        self.model = torch.compile(self.net) if compile_model else self.net
 
     def _get_legal_logits(self, board: chess.Board):
         """
         Passe l'état dans le réseau et applique le masque des coups légaux.
+        Renvoie (logits masqués, valeur, indices légaux, {indice: coup}).
         """
-        state_t = torch.tensor(board_to_tensor(board), dtype=torch.float32, device=self.device).unsqueeze(0)
-        
+        state_t = torch.from_numpy(board_to_tensor(board)).unsqueeze(0).to(self.device)
+
         with torch.no_grad():
             policy_logits, value = self.model(state_t)
-            policy_logits = policy_logits.squeeze(0).cpu().numpy()
+            policy_logits = policy_logits.squeeze(0).float().cpu().numpy()
             value = value.squeeze(0).item()
 
-        legal_mask = get_legal_action_mask(board)
-        legal_indices = np.where(legal_mask > 0)[0]
+        action_map = legal_action_map(board)
+        legal_indices = np.fromiter(action_map.keys(), dtype=np.int64, count=len(action_map))
 
         if len(legal_indices) == 0:
-            return None, value, []
+            return None, value, legal_indices, action_map
 
         masked_logits = np.full_like(policy_logits, -1e9)
         masked_logits[legal_indices] = policy_logits[legal_indices]
 
-        return masked_logits, value, legal_indices
+        return masked_logits, value, legal_indices, action_map
 
     def select_action(self, board: chess.Board) -> chess.Move:
         raise NotImplementedError("La méthode select_action doit être implémentée par les sous-classes.")
 
     def save(self, path: str):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        torch.save(self.model.state_dict(), path)
+        save_weights(self.net, path)
 
     def load(self, path: str) -> bool:
-        if os.path.exists(path):
-            self.model.load_state_dict(torch.load(path, map_location=self.device))
-            self.model.eval()
-            return True
-        return False
+        """Charge des poids (tout format produit par le projet). Renvoie False si le fichier n'existe pas."""
+        if not os.path.exists(path):
+            return False
+        load_weights(self.net, path, device=self.device)
+        self.net.eval()
+        return True
+
+
+class RandomAgent:
+    """Agent de référence jouant un coup légal uniformément au hasard (sans réseau)."""
+    def __init__(self, seed: int = None):
+        self.rng = random.Random(seed)
+
+    def select_action(self, board: chess.Board) -> chess.Move:
+        moves = list(board.legal_moves)
+        return self.rng.choice(moves) if moves else None
 
 
 class GreedyAgent(BaseChessAgent):
+    """Joue le coup légal de plus haut logit de policy."""
     def select_action(self, board: chess.Board) -> chess.Move:
-        masked_logits, _, legal_indices = self._get_legal_logits(board)
+        masked_logits, _, legal_indices, action_map = self._get_legal_logits(board)
         if len(legal_indices) == 0:
             return None
-
-        best_action = int(np.argmax(masked_logits))
-        return action_to_move(best_action, board)
+        return action_map[int(np.argmax(masked_logits))]
 
 
 class EpsilonGreedyAgent(BaseChessAgent):
+    """Greedy, mais joue un coup légal aléatoire avec probabilité epsilon."""
     def __init__(self, epsilon: float = 0.1, **kwargs):
         super().__init__(**kwargs)
         self.epsilon = epsilon
 
     def select_action(self, board: chess.Board) -> chess.Move:
-        masked_logits, _, legal_indices = self._get_legal_logits(board)
+        masked_logits, _, legal_indices, action_map = self._get_legal_logits(board)
         if len(legal_indices) == 0:
             return None
 
@@ -84,39 +100,50 @@ class EpsilonGreedyAgent(BaseChessAgent):
             chosen_action = int(np.random.choice(legal_indices))
         else:
             chosen_action = int(np.argmax(masked_logits))
-
-        return action_to_move(chosen_action, board)
+        return action_map[chosen_action]
 
 
 class UCBAgent(BaseChessAgent):
-    def __init__(self, c_param: float = 1.41, **kwargs):
+    """
+    Heuristique d'exploration « à la UCB » — ce n'est PAS un vrai UCB :
+    score = logit de policy (utilisé comme pseudo-Q) + c * sqrt(ln(1 + N(s)) / (1 + N(s, a))).
+    Les compteurs sont mémorisés par FEN ; la mémoire est vidée quand elle dépasse `max_states`.
+    Sert d'agent de comparaison/jeu, pas d'agent d'entraînement.
+    """
+    def __init__(self, c_param: float = 1.41, max_states: int = 100_000, **kwargs):
         super().__init__(**kwargs)
         self.c_param = c_param
+        self.max_states = max_states
+        self.reset_memory()
+
+    def reset_memory(self):
         self.visit_counts = {}
         self.state_visits = {}
 
     def select_action(self, board: chess.Board) -> chess.Move:
-        masked_logits, _, legal_indices = self._get_legal_logits(board)
+        masked_logits, _, legal_indices, action_map = self._get_legal_logits(board)
         if len(legal_indices) == 0:
             return None
 
         fen = board.fen()
         if fen not in self.visit_counts:
-            self.visit_counts[fen] = {act: 0 for act in legal_indices}
+            if len(self.visit_counts) >= self.max_states:
+                self.reset_memory()
+            self.visit_counts[fen] = {int(act): 0 for act in legal_indices}
             self.state_visits[fen] = 0
 
         total_state_visits = self.state_visits[fen]
 
         ucb_scores = {}
         for act in legal_indices:
-            q_value = masked_logits[act]
+            act = int(act)
             n_a = self.visit_counts[fen][act]
             exploration_bonus = self.c_param * np.sqrt(np.log(1 + total_state_visits) / (1 + n_a))
-            ucb_scores[act] = q_value + exploration_bonus
+            ucb_scores[act] = masked_logits[act] + exploration_bonus
 
         best_action = max(ucb_scores, key=ucb_scores.get)
 
         self.visit_counts[fen][best_action] += 1
         self.state_visits[fen] += 1
 
-        return action_to_move(best_action, board)
+        return action_map[best_action]

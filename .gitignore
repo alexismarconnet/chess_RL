@@ -37,9 +37,17 @@ env/
 # Project Data & Models (ignore large checkpoints and saved buffers)
 saved_models/*.pt
 saved_models/*.pth
+saved_models/*.ckpt
 data/*.pkl
 data/*.json
+data/*.pgn
 
 # Logs
 logs/
 *.log
+
+# Tests
+.pytest_cache/
+
+# Notes personnelles (non versionnées)
+AUDIT.md

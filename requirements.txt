@@ -1,3 +1,5 @@
-python-chess
-numpy
-torch
+chess>=1.11
+numpy>=1.26
+torch>=2.4
+Pillow>=10
+pytest>=8
