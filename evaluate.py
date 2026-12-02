@@ -3,7 +3,7 @@ import random
 import numpy as np
 import torch
 import chess
-from environment import ChessEnvironment
+from environment import ChessEnvironment, get_outcome
 from agent import MCTSAgent, RandomAgent
 
 DEFAULT_MODEL_PATH = "saved_models/chess_agent.pt"
@@ -17,10 +17,33 @@ def choose_move(agent, board: chess.Board) -> chess.Move:
     return agent.select_action(board)
 
 
-def play_game(white, black, max_plies: int = 300) -> str:
-    """Joue une partie et renvoie "1-0", "0-1" ou "1/2-1/2" (nulle si max_plies est atteint)."""
+def make_opening(plies: int, rng: random.Random) -> list:
+    """Tire `plies` demi-coups légaux au hasard depuis la position initiale (sans finir la partie)."""
+    if plies <= 0:
+        return []
+    while True:
+        board = chess.Board()
+        moves = []
+        for _ in range(plies):
+            move = rng.choice(list(board.legal_moves))
+            board.push(move)
+            moves.append(move)
+            if get_outcome(board) is not None:
+                break
+        if get_outcome(board) is None:
+            return moves
+
+
+def play_game(white, black, max_plies: int = 300, opening=None) -> str:
+    """
+    Joue une partie et renvoie "1-0", "0-1" ou "1/2-1/2" (nulle si max_plies est atteint).
+    `opening` : liste de coups joués d'office avant que les agents prennent la main
+    (non comptés dans max_plies).
+    """
     env = ChessEnvironment()
     env.reset()
+    for move in opening or []:
+        env.step(move)
     for _ in range(max_plies):
         player = white if env.board.turn == chess.WHITE else black
         move = choose_move(player, env.board)
@@ -37,16 +60,24 @@ def play_game(white, black, max_plies: int = 300) -> str:
     return "1/2-1/2"
 
 
-def play_match(agent_a, agent_b, num_games: int, max_plies: int = 300, verbose: bool = False) -> dict:
+def play_match(agent_a, agent_b, num_games: int, max_plies: int = 300, opening_plies: int = 4,
+               rng: random.Random = None, verbose: bool = False) -> dict:
     """
-    Fait jouer `num_games` parties entre A et B en alternant les couleurs (A a les Blancs aux parties paires).
+    Fait jouer `num_games` parties entre A et B, par paires : chaque paire part d'une même ouverture
+    aléatoire de `opening_plies` demi-coups, A ayant les Blancs dans la première partie et les Noirs
+    dans la seconde. Sans ouverture, deux agents déterministes (MCTS à température 0) rejoueraient
+    toujours les deux mêmes parties.
     Renvoie {"wins", "draws", "losses", "score"} du point de vue de A (score = (V + 0.5 N) / parties).
     """
+    rng = rng or random.Random()
     wins = draws = losses = 0
+    opening = []
     for g in range(num_games):
         a_is_white = (g % 2 == 0)
+        if a_is_white:
+            opening = make_opening(opening_plies, rng)
         white, black = (agent_a, agent_b) if a_is_white else (agent_b, agent_a)
-        result = play_game(white, black, max_plies=max_plies)
+        result = play_game(white, black, max_plies=max_plies, opening=opening)
         if result == "1/2-1/2":
             draws += 1
         elif (result == "1-0") == a_is_white:
@@ -54,7 +85,9 @@ def play_match(agent_a, agent_b, num_games: int, max_plies: int = 300, verbose: 
         else:
             losses += 1
         if verbose:
-            print(f"Partie {g + 1}/{num_games} | A {'Blancs' if a_is_white else 'Noirs'} | {result}")
+            opening_txt = " ".join(m.uci() for m in opening) or "-"
+            print(f"Partie {g + 1}/{num_games} | A {'Blancs' if a_is_white else 'Noirs'} | "
+                  f"ouverture {opening_txt} | {result}")
     score = (wins + 0.5 * draws) / max(1, num_games)
     return {"wins": wins, "draws": draws, "losses": losses, "score": score}
 
@@ -67,6 +100,8 @@ def main():
     parser.add_argument("--games", type=int, default=10, help="Nombre de parties.")
     parser.add_argument("--num_simulations", type=int, default=30, help="Simulations MCTS par coup.")
     parser.add_argument("--max_plies", type=int, default=300, help="Demi-coups max par partie (au-delà : nulle).")
+    parser.add_argument("--opening_plies", type=int, default=4,
+                        help="Demi-coups aléatoires d'ouverture, communs à chaque paire de parties (0 = aucun).")
     parser.add_argument("--seed", type=int, default=None, help="Graine aléatoire.")
     parser.add_argument("--compile", action="store_true", help="Utiliser torch.compile.")
     args = parser.parse_args()
@@ -89,7 +124,8 @@ def main():
         if not agent_b.load(args.model_b):
             parser.error(f"Modèle B introuvable : {args.model_b}")
 
-    stats = play_match(agent_a, agent_b, args.games, max_plies=args.max_plies, verbose=True)
+    stats = play_match(agent_a, agent_b, args.games, max_plies=args.max_plies,
+                       opening_plies=args.opening_plies, rng=random.Random(args.seed), verbose=True)
     print(f"\nA : {stats['wins']} V / {stats['draws']} N / {stats['losses']} D | score = {stats['score']:.3f}")
 
 

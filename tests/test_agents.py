@@ -130,3 +130,131 @@ def test_material_target_used_for_truncated_games():
     assert result == "max_steps"
     z_white, z_black = (entry[3] for entry in buffer.buffer)
     assert np.isclose(z_white, np.tanh(0.2 * 9)) and np.isclose(z_black, -np.tanh(0.2 * 9))
+
+
+def test_make_opening_is_legal_and_not_terminal():
+    from evaluate import make_opening
+    from environment import get_outcome
+    rng = random.Random(0)
+    for _ in range(50):
+        moves = make_opening(4, rng)
+        board = chess.Board()
+        for m in moves:
+            assert m in board.legal_moves
+            board.push(m)
+        assert len(moves) == 4 and get_outcome(board) is None
+    assert make_opening(0, rng) == []
+
+
+def test_paired_openings_are_color_fair():
+    # Un agent déterministe contre lui-même : chaque ouverture est jouée une fois avec chaque couleur,
+    # donc les deux parties d'une paire sont identiques et le score vaut exactement 0.5.
+    agent = GreedyAgent(model=small_net(), device="cpu")
+    stats = play_match(agent, agent, num_games=6, max_plies=30, opening_plies=4, rng=random.Random(3))
+    assert stats["score"] == 0.5
+    assert stats["wins"] == stats["losses"]
+
+
+def _filled_buffer(n=8):
+    env = ChessEnvironment()
+    buffer = ReplayBuffer(capacity=100)
+    state = env.reset()
+    policy = np.zeros(NUM_ACTIONS, dtype=np.float32)
+    policy[796] = 1.0
+    for i in range(n):
+        buffer.push(state, policy, 1.0 if i % 2 else -1.0)
+    return buffer
+
+
+def test_value_only_step_leaves_policy_head_untouched():
+    import torch
+    agent = MCTSAgent(num_simulations=4, model=small_net(), device="cpu")
+    trainer = Trainer(agent, lr=1e-2)
+    policy_before = agent.net.policy_fc.weight.detach().clone()
+    value_before = agent.net.value_fc2.weight.detach().clone()
+    trainer.train_step(_filled_buffer(), batch_size=8, policy_weight=0.0)
+    # Seule la décroissance de poids d'AdamW (lr * 1e-4) touche la tête policy : négligeable
+    assert torch.allclose(agent.net.policy_fc.weight, policy_before, atol=1e-5)
+    assert not torch.allclose(agent.net.value_fc2.weight, value_before)
+
+
+def test_selfplay_agent_plays_the_games():
+    random.seed(0)
+    np.random.seed(0)
+    candidate = MCTSAgent(num_simulations=2, model=small_net(), device="cpu")
+    player = ScriptedAgent(["e2e4", "e7e5"])
+    trainer = Trainer(candidate, selfplay_agent=player)
+    env = ChessEnvironment()
+    _, result, positions = trainer.play_self_game(env, ReplayBuffer(capacity=10), max_steps=2, random_opening=(0, 0))
+    assert positions == 2 and [m.uci() for m in env.board.move_stack] == ["e2e4", "e7e5"]
+
+
+def test_gate_and_lr_rules():
+    from train import gate_passes, anchor_passes, resolve_lr
+    assert gate_passes(0.6, 0.6) and gate_passes(0.8, 0.6)
+    assert not gate_passes(0.5, 0.6)  # un agent identique (score 0.5) n'est jamais promu
+    assert anchor_passes(0.5) and not anchor_passes(0.45)
+    assert resolve_lr(None, "supervised.pt") == 1e-4
+    assert resolve_lr(None, None) == 1e-3
+    assert resolve_lr(3e-4, "supervised.pt") == 3e-4
+
+
+def test_train_main_value_only_counting_and_best_file(tmp_path, monkeypatch):
+    """
+    Lancement réel de train.py (très petits paramètres) :
+    - l'itération 1 n'entraîne pas (buffer < batch) et ne consomme donc pas la phase valeur seule ;
+    - l'itération 2 est en valeur seule, la 3 entraîne aussi la policy ;
+    - avec --gating, <save_path>_best.pt existe dès le départ, même sans promotion.
+    """
+    import csv
+    import sys
+    import train
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [
+        "train.py", "--num_games", "3", "--games_per_iteration", "1", "--max_steps", "4",
+        "--batch_size", "8", "--num_simulations", "2", "--value_only_iterations", "1",
+        "--gating", "--gate_games", "2", "--gate_threshold", "1.01", "--eval_every", "0",
+        "--save_path", str(tmp_path / "rl.pt"), "--seed", "0",
+    ])
+    train.main()
+    assert (tmp_path / "rl_best.pt").exists()
+    (log_path,) = (tmp_path / "logs").iterdir()
+    rows = list(csv.DictReader(open(log_path)))
+    assert [r["train_steps"] != "0" for r in rows] == [False, True, True]
+    assert [r["value_only"] for r in rows] == ["", "1", "0"]
+    assert [r["promoted"] for r in rows] == ["", "0", "0"]
+
+
+def test_policy_head_optimizer_reset_after_value_only_phase():
+    """
+    Après une phase « valeur seule », la tête policy doit repartir avec un état AdamW neuf :
+    son premier pas doit être identique à celui d'un optimiseur neuf (sinon la correction de biais,
+    faussée par les pas à gradient nul, donne des pas trop grands).
+    """
+    import copy
+    import torch
+    buffer = _filled_buffer(16)
+    for i in range(16):  # pi variées pour que la tête policy ait un vrai gradient
+        buffer.buffer[i] = (buffer.buffer[i][0], np.array([796 + i], dtype=np.int16),
+                            np.array([1.0], dtype=np.float16), buffer.buffer[i][3])
+
+    agent = MCTSAgent(num_simulations=2, model=small_net(), device="cpu")
+    trainer = Trainer(agent, lr=1e-3)
+    for _ in range(30):
+        trainer.train_step(buffer, batch_size=8, policy_weight=0.0)
+    assert trainer.reset_policy_head_optimizer_state() > 0
+    assert all(p not in trainer.optimizer.state
+               for n, p in agent.net.named_parameters() if n.startswith("policy_"))
+    assert all(p in trainer.optimizer.state
+               for n, p in agent.net.named_parameters() if n.startswith("value_"))
+
+    fresh_agent = MCTSAgent(num_simulations=2, model=copy.deepcopy(agent.net), device="cpu")
+    fresh = Trainer(fresh_agent, lr=1e-3)
+
+    def policy_step(tr):
+        before = tr.agent.net.policy_fc.weight.detach().clone()
+        random.seed(123)
+        tr.train_step(buffer, batch_size=8, policy_weight=1.0)
+        return tr.agent.net.policy_fc.weight.detach() - before
+
+    assert torch.allclose(policy_step(trainer), policy_step(fresh), atol=1e-7)

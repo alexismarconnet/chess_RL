@@ -3,7 +3,7 @@ import tkinter as tk
 from tkinter import messagebox
 import chess
 from PIL import Image, ImageTk
-from environment import ChessEnvironment
+from environment import ChessEnvironment, get_outcome
 
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "pieces")
 
@@ -92,8 +92,11 @@ class BoardView:
 
     def status_text(self) -> str:
         board = self.env.board
-        if self.env.is_game_over():
-            return f"Partie terminée : {board.result()}"
+        outcome = get_outcome(board)
+        if outcome is not None:
+            # board.result() renverrait "*" pour une triple répétition ou la règle des 50 coups,
+            # que get_outcome (règles du projet) considère comme des nulles effectives.
+            return f"Partie terminée : {outcome.result()}"
         text = "Tour : Blancs (♔)" if board.turn == chess.WHITE else "Tour : Noirs (♚)"
         if board.is_check():
             text += " — ÉCHEC !"

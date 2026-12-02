@@ -81,7 +81,7 @@ Les interfaces graphiques utilisent **Tkinter**, qui ne s'installe pas avec `pip
 ```mermaid
 flowchart LR
     PGN[(data/games.pgn)] -->|train_supervised.py<br/>optionnel| PT[saved_models/chess_agent.pt]
-    PT -->|train.py --resume| SP[Self-play MCTS]
+    PT -->|train.py --init_from| SP[Self-play MCTS]
     SP -->|positions s, pi, z| RB[(Replay buffer)]
     RB -->|mini-lots| GD[Descente de gradient]
     GD -->|nouveaux poids| SP
@@ -96,16 +96,28 @@ flowchart LR
 
 ### Entraînement RL (self-play)
 ```bash
-python train.py --num_games 100 --num_simulations 50 --batch_size 256 --eval_every 20
+python train.py --num_games 100 --num_simulations 50
 ```
-*Options clés* (défauts entre parenthèses) : `--num_games` (20), `--num_simulations` (30), `--mcts_batch_size` (8), `--batch_size` (256), `--train_steps_per_game`, `--max_steps` (250), `--buffer_capacity` (100 000), `--lr` (1e-3), `--save_path`, `--use_material_rewards`, `--resume`, `--checkpoint_every` (10), `--eval_every` (0 = jamais), `--eval_games` (4), `--seed`, `--compile`.
+*Options clés* (défauts entre parenthèses) : `--num_games` (20), `--games_per_iteration` (25), `--train_steps_per_iteration`, `--value_only_iterations` (0), `--num_simulations` (30), `--mcts_batch_size` (8), `--batch_size` (256), `--max_steps` (250), `--buffer_capacity` (100 000), `--lr` (1e-4 avec `--init_from`, sinon 1e-3), `--save_path`, `--use_material_rewards`, `--resume`, `--init_from`, `--eval_every` (1 itération ; 0 = jamais), `--eval_games` (10), `--eval_opponent` (`both`), `--eval_reference`, `--eval_opening_plies` (4), `--gating`, `--gate_games` (30), `--gate_threshold` (0.6), `--seed`, `--compile`.
 
-- Après chaque partie, l'entraînement ne commence que lorsque le buffer contient au moins `--batch_size` positions. Le nombre de pas de gradient vaut `--train_steps_per_game`, ou par défaut `max(1, 2 × positions_ajoutées // batch_size)`.
+- **Entraînement par itérations** : chaque itération joue `--games_per_iteration` parties avec des poids figés, puis fait `--train_steps_per_iteration` pas de gradient (par défaut `max(1, 2 × positions_de_l'itération // batch_size)`), sur le buffer conservé d'une itération à l'autre. Viennent ensuite le gating (si activé), l'évaluation et la sauvegarde.
+- `--value_only_iterations N` : pendant les N premières itérations du lancement **qui entraînent réellement** (une itération dont le buffer est encore trop petit ne compte pas), seule la perte de valeur est rétropropagée. La tête policy est figée, mais le tronc commun apprend : les sorties de la policy peuvent donc légèrement bouger.
+- Sans `--lr`, le taux vaut 1e-4 avec `--init_from` (affiner un modèle existant) et 1e-3 sinon. Avec `--resume`, c'est celui de l'optimiseur sauvegardé. Le lr utilisé est affiché au démarrage.
 - `--max_steps` compte les coups MCTS (hors ouverture aléatoire) ; une partie qui l'atteint est notée `max_steps` et traitée comme une nulle pour la cible `z`.
-- Les poids sont écrits dans `--save_path` (`saved_models/chess_agent.pt` par défaut) toutes les `--checkpoint_every` parties et à la fin. Un checkpoint complet (poids, optimiseur, numéro de partie) est écrit à côté, en `.ckpt`.
+- Les poids sont écrits dans `--save_path` (`saved_models/chess_agent.pt` par défaut) à la fin de chaque itération. Un checkpoint complet (poids, optimiseur, numéro de partie) est écrit à côté, en `.ckpt`.
 - `--resume` charge le `.ckpt` s'il existe, **sinon** le `.pt`. Sans `--resume`, l'entraînement repart de zéro et écrase les fichiers existants.
+- `--init_from FICHIER` démarre depuis d'autres poids (typiquement le modèle supervisé), avec un optimiseur neuf, **sans modifier ce fichier** : les résultats vont dans `--save_path`. Incompatible avec `--resume`.
+- **Évaluation** (`--eval_every N`) : toutes les N itérations, `--eval_games` parties contre chaque adversaire choisi par `--eval_opponent` :
+  - `random` : un joueur aléatoire ;
+  - `reference` : le modèle de référence, c'est-à-dire par défaut le **modèle de départ du premier lancement** (le modèle supervisé avec `--init_from`), conservé dans le `.ckpt` et donc identique après chaque `--resume` ; ou le fichier donné par `--eval_reference` ;
+  - `both` (défaut) : les deux.
+
+  Un score > 0.5 contre la référence signifie que le RL a amélioré le modèle. Les scores sont aussi écrits dans le journal CSV (`eval_random_score`, `eval_reference_score`).
+- **Gating** (`--gating`, comme AlphaGo Zero) : le self-play est joué par le **meilleur modèle validé**, pas par le modèle en cours d'entraînement. À la fin de chaque itération, le candidat affronte ce meilleur modèle sur `--gate_games` parties. S'il atteint `--gate_threshold`, il doit encore faire au moins 0.5 contre le **modèle de départ** (l'ancre, conservée dans le `.ckpt` au fil des reprises) sur `--gate_games` parties. Seulement alors il devient le meilleur, et ses poids sont écrits dans `<save_path>_best.pt` (par exemple `saved_models/rl_best.pt`). Ce fichier est écrit dès le début du run (avec le modèle de départ), puis à chaque promotion : c'est lui qu'il faut utiliser pour jouer ou évaluer.
+  - Pourquoi 30 parties et 0.6 ? Avec 20 parties et 0.55, un candidat de même force était promu environ une fois sur trois, et un candidat plus faible (score réel 0.45) encore environ une fois sur six : les promotions chanceuses s'accumulaient. Avec 30 parties et 0.6, ces taux tombent à environ 12 % et 3 %, et le contrôle contre l'ancre empêche de dériver sous le modèle de départ. Le risque n'est pas nul pour autant : c'est un test statistique.
+  - Coût : `--gate_games` parties par itération, et autant en plus quand le seuil est atteint. Colonnes CSV : `gate_score`, `anchor_score`, `promoted`.
 - Le replay buffer n'est pas sauvegardé : il repart vide à chaque lancement.
-- Un journal CSV (une ligne par partie) est écrit dans `logs/`.
+- Un journal CSV (une ligne par partie) est écrit dans `logs/`. Les informations d'itération (`train_steps`, `value_only`, pertes, scores) sont sur la dernière ligne de chaque itération.
 - `--use_material_rewards` : pour les parties coupées par `--max_steps` (issue inconnue), la cible vaut `z = tanh(0.2 × différence de matériel en pions)` au lieu de 0. Une nulle réellement survenue vaut toujours 0. Dans nos essais courts, ce flag n'a pas amélioré les résultats (plus de nulles par répétition qu'avec la valeur par défaut) : à réserver à l'expérimentation.
 
 ### Pré-entraînement supervisé
@@ -117,14 +129,19 @@ python train_supervised.py --pgn_path data/games.pgn --epochs 3 --batch_size 256
 - Les positions sont mélangées par blocs (`--shuffle_buffer`), une partie des parties sert à la validation (`--val_fraction`, avec perte et précision top-1 affichées), et seules les parties terminées (`1-0`, `0-1`, `1/2-1/2`) sont utilisées.
 - Cible : `pi` = le coup réellement joué (one-hot), `z` = le résultat de la partie vu du joueur au trait.
 - Si `--save_path` existe déjà, ses poids sont repris (sauf avec `--fresh`) ; le fichier est **écrasé** à la fin de chaque époque.
-- Seul le `.pt` est écrit. Pour enchaîner sur le self-play avec `train.py --resume`, supprimez d'abord un éventuel `.ckpt` du même nom, sinon c'est l'ancien checkpoint RL qui sera repris.
+- Seul le `.pt` est écrit. Pour enchaîner sur le self-play, utilisez `--init_from`, qui suivra les progrès par rapport au modèle supervisé :
+  ```bash
+  python train_supervised.py --save_path saved_models/supervised.pt
+  python train.py --init_from saved_models/supervised.pt --save_path saved_models/rl.pt --num_games 1000 --num_simulations 200 --value_only_iterations 4 --gating
+  ```
+- **Pourquoi ces réglages ?** Lancé avec un lr de 1e-3, en entraînant la policy dès les deux premières parties, le RL dégrade le modèle supervisé (score d'environ 0.15 contre lui sur un run de 950 parties). La policy apprend par cœur les quelques parties disponibles et perd ce qu'elle avait appris des parties humaines. Le modèle dégradé produit ensuite lui-même ses données. Le lr de 1e-4, la phase « valeur seule » (entraîner la valeur sur le self-play améliore le modèle, contrairement à la policy au début) et le gating évitent cette spirale. Une amélioration réelle par rapport au supervisé demande en revanche beaucoup de parties (des milliers).
 
 ### Évaluation
 ```bash
 python evaluate.py --model_a saved_models/chess_agent.pt --opponent random --games 10
 python evaluate.py --model_a nouveau.pt --opponent model --model_b ancien.pt --games 20
 ```
-Les couleurs alternent à chaque partie ; les agents MCTS jouent de façon déterministe (température 0, sans bruit). Le score vaut `(victoires + 0.5 × nulles) / parties`. Autres options : `--num_simulations` (30), `--max_plies` (300, au-delà : nulle), `--seed`, `--compile`.
+Les parties se jouent par paires : chaque paire part d'une même ouverture aléatoire de `--opening_plies` demi-coups (4 par défaut), A ayant les Blancs puis les Noirs. Sans cela, deux agents MCTS déterministes (température 0, sans bruit) rejoueraient toujours les deux mêmes parties. Le score vaut `(victoires + 0.5 × nulles) / parties`. Autres options : `--num_simulations` (30), `--max_plies` (300, au-delà : nulle), `--seed`, `--compile`.
 
 ---
 

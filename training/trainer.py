@@ -14,13 +14,22 @@ class Trainer:
     Gestionnaire d'entraînement AlphaZero : génération de parties (self-play MCTS)
     et descente de gradient sur les cibles (pi, z).
     """
-    def __init__(self, agent: MCTSAgent, lr: float = 1e-3, weight_decay: float = 1e-4):
+    def __init__(self, agent: MCTSAgent, lr: float = 1e-3, weight_decay: float = 1e-4,
+                 selfplay_agent: MCTSAgent = None):
+        """
+        - `agent` : le modèle entraîné (candidat).
+        - `selfplay_agent` : l'agent qui JOUE les parties de self-play (défaut : `agent`).
+          Avec le gating, c'est le meilleur modèle validé, pour qu'un candidat dégradé
+          ne produise pas lui-même ses données d'entraînement.
+        """
         self.agent = agent
+        self.selfplay_agent = selfplay_agent
         self.optimizer = optim.AdamW(self.agent.net.parameters(), lr=lr, weight_decay=weight_decay)
 
-    def train_step(self, buffer: ReplayBuffer, batch_size: int = 256):
+    def train_step(self, buffer: ReplayBuffer, batch_size: int = 256, policy_weight: float = 1.0):
         """
-        Une mise à jour des poids : perte Policy (cross-entropy vs pi MCTS) + perte Value (MSE vs z).
+        Une mise à jour des poids : policy_weight * perte Policy (cross-entropy vs pi MCTS)
+        + perte Value (MSE vs z). policy_weight=0 n'entraîne que la valeur.
         Renvoie (policy_loss, value_loss), ou (0.0, 0.0) si le buffer est trop petit.
         """
         if len(buffer) < batch_size:
@@ -31,7 +40,7 @@ class Trainer:
         states, target_policies, target_values = buffer.sample(batch_size, self.agent.device)
 
         policy_loss, value_loss, _ = compute_losses(self.agent.model, states, target_policies, target_values)
-        total_loss = policy_loss + value_loss
+        total_loss = policy_weight * policy_loss + value_loss
 
         self.optimizer.zero_grad()
         total_loss.backward()
@@ -66,10 +75,11 @@ class Trainer:
 
         steps = 0
         game_history = []
+        player = getattr(self, "selfplay_agent", None) or self.agent
 
         while not done and steps < max_steps:
             temperature = 1.0 if steps < temperature_moves else 0.0
-            move, policy = self.agent.get_action_and_policy(env.board, temperature=temperature, add_noise=True)
+            move, policy = player.get_action_and_policy(env.board, temperature=temperature, add_noise=True)
             if move is None:
                 break
 
@@ -98,6 +108,21 @@ class Trainer:
             buffer.push(st, pol, z)
 
         return steps, result, len(game_history)
+
+    def reset_policy_head_optimizer_state(self) -> int:
+        """
+        Efface l'état AdamW (moments et compteur de pas) des paramètres de la tête policy.
+        À appeler quand la policy recommence à apprendre après une phase « valeur seule » :
+        pendant cette phase, ses gradients sont nuls mais AdamW avance quand même son compteur,
+        ce qui fausse la correction de biais et donne ensuite des pas jusqu'à ~2x trop grands.
+        Avec un état neuf, les premiers pas de la policy ont la taille prévue (lr).
+        Renvoie le nombre de paramètres réinitialisés.
+        """
+        count = 0
+        for name, param in self.agent.net.named_parameters():
+            if name.startswith("policy_") and self.optimizer.state.pop(param, None) is not None:
+                count += 1
+        return count
 
     # Sauvegarde / reprise de l'état de l'optimiseur
     def state_dict(self) -> dict:
