@@ -35,6 +35,8 @@ class ChessNet(nn.Module):
     def __init__(self, in_channels: int = NUM_PLANES, num_actions: int = NUM_ACTIONS,
                  num_blocks: int = 8, hidden_dim: int = 128):
         super().__init__()
+        self.num_blocks = num_blocks
+        self.hidden_dim = hidden_dim
 
         # 1. Convolution initiale
         self.conv_in = nn.Conv2d(in_channels, hidden_dim, kernel_size=3, padding=1, bias=False)
@@ -81,6 +83,22 @@ _COMPILE_PREFIX = "_orig_mod."
 def clean_state_dict(state_dict: dict) -> dict:
     """Retire le préfixe '_orig_mod.' ajouté par torch.compile (anciens checkpoints)."""
     return {k.removeprefix(_COMPILE_PREFIX): v for k, v in state_dict.items()}
+
+
+def infer_arch(state_dict: dict) -> dict:
+    """Architecture (num_blocks, hidden_dim) d'un state_dict de ChessNet, déduite de la forme des poids."""
+    sd = clean_state_dict(state_dict)
+    hidden_dim = sd["conv_in.weight"].shape[0]
+    num_blocks = len({k.split(".")[1] for k in sd if k.startswith("res_blocks.")})
+    return {"num_blocks": num_blocks, "hidden_dim": hidden_dim}
+
+
+def read_state_dict(path: str, device=None) -> dict:
+    """state_dict d'un fichier de poids (simple ou checkpoint complet {"model": ...}), sans préfixe compile."""
+    obj = torch.load(path, map_location=device, weights_only=True)
+    if isinstance(obj, dict) and isinstance(obj.get("model"), dict):
+        obj = obj["model"]
+    return clean_state_dict(obj)
 
 
 def save_weights(net: nn.Module, path: str):

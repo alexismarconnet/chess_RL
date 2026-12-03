@@ -23,7 +23,15 @@ Un projet complet d'Apprentissage par Renforcement (RL) et Supervisé pour entra
 chess_RL/
 ├── agent/
 │   ├── base_agent.py          # Base commune (réseau, save/load) + Random, Greedy, ε-Greedy, UCB (heuristique)
-│   └── mcts_agent.py          # MCTS PUCT par lots (virtual loss, cache de transposition)
+│   └── mcts_agent.py          # Agent MCTS (s'appuie sur engine/mcts.py)
+├── engine/                    # Moteur de jeu rapide (sans torch côté workers)
+│   ├── mcts.py                # Recherche PUCT par lots, en générateur reprenable (arbre en tableaux numpy)
+│   ├── games.py               # Parties de self-play et de match (écrites une seule fois, en générateurs)
+│   ├── parallel.py            # ParallelRunner (serveur GPU + workers CPU) / SequentialRunner
+│   ├── worker.py              # Processus worker : fait avancer des dizaines de parties à la fois
+│   ├── gpu.py                 # Inférence rapide : BatchNorm fusionnées, fp16, CUDA Graphs
+│   ├── packing.py             # Format compact des demandes d'évaluation
+│   └── resign.py              # Calibration du seuil d'abandon
 ├── environment/
 │   ├── chess_env.py           # Environnement (règles, fins de partie, récompenses)
 │   └── board_encoder.py       # Tenseur (17, 8, 8), espace d'actions (4288), NUM_PLANES / NUM_ACTIONS
@@ -35,6 +43,7 @@ chess_RL/
 │   └── replay_buffer.py       # Replay buffer compact (pi creux, états float16)
 ├── tools/
 │   ├── board_view.py          # Échiquier Tkinter commun (dessin, clics, choix de promotion)
+│   ├── bench_selfplay.py      # Benchmark du self-play (séquentiel / parallèle)
 │   └── play_gui.py            # Humain contre humain
 ├── tests/                     # Tests pytest
 ├── assets/pieces/             # Images PNG des pièces
@@ -95,10 +104,44 @@ flowchart LR
 ## 🏋️‍♂️ Entraînement
 
 ### Entraînement RL (self-play)
+L'apprentissage est **purement par renforcement** : les seules données d'entraînement sont les parties de self-play (cibles π = visites du MCTS, z = résultat). Le modèle supervisé ne sert, au besoin, que de poids de départ.
 ```bash
-python train.py --num_games 100 --num_simulations 50
+# Depuis zéro (comme AlphaZero) : petit réseau 64 x 6, 100 simulations
+python train.py --preset scratch --save_path saved_models/scratch.pt
+# Affiner le modèle supervisé, avec gating
+python train.py --preset finetune --init_from saved_models/supervised.pt --save_path saved_models/rl.pt
+# Essai rapide d'une idée (quelques minutes), combinable avec --init_from
+python train.py --preset quick --save_path saved_models/essai.pt
 ```
-*Options clés* (défauts entre parenthèses) : `--num_games` (20), `--games_per_iteration` (25), `--train_steps_per_iteration`, `--value_only_iterations` (0), `--num_simulations` (30), `--mcts_batch_size` (8), `--batch_size` (256), `--max_steps` (250), `--buffer_capacity` (100 000), `--lr` (1e-4 avec `--init_from`, sinon 1e-3), `--save_path`, `--use_material_rewards`, `--resume`, `--init_from`, `--eval_every` (1 itération ; 0 = jamais), `--eval_games` (10), `--eval_opponent` (`both`), `--eval_reference`, `--eval_opening_plies` (4), `--gating`, `--gate_games` (30), `--gate_threshold` (0.6), `--seed`, `--compile`.
+Un préréglage (`--preset`) ne fait que changer des valeurs par défaut : toute option donnée explicitement l'emporte.
+
+| Préréglage | Réseau | Simulations | Parties / itération | Total | Autres |
+|---|---|---|---|---|---|
+| `scratch` | 64 × 6 | 100 | 256 | 20 000 | lr 1e-3, évaluation contre aléatoire et départ |
+| `finetune` | celui de `--init_from` | 200 | 128 | 5 000 | gating, `--init_from` ou `--resume` requis |
+| `quick` | 128 × 8 (ou `--blocks/--channels`) | 50 | 64 | 256 | gating chaque itération sur 20 parties, éval toutes les 2 |
+
+*Options clés* (défauts entre parenthèses) :
+- volume : `--num_games` (20), `--games_per_iteration` (25), `--train_steps_per_iteration`, `--value_only_iterations` (0), `--batch_size` (256), `--buffer_capacity` (100 000), `--lr` (1e-4 avec `--init_from`, sinon 1e-3) ;
+- recherche : `--num_simulations` (30), `--mcts_batch_size` (8), `--max_steps` (250), `--reuse_tree` (non), `--resign` (oui), `--resign_threshold` (-0.9), `--resign_control` (0.1), `--use_material_rewards` ;
+- moteur : `--workers` (min(8, CPU − 2) ; 0 = séquentiel), `--parallel_games` (128), `--fp16` (oui ; `--no-fp16` pour l'inférence fp32 exacte) ;
+- réseau (départ de zéro) : `--blocks` (8), `--channels` (128). Au chargement (`--init_from`, `--resume`, `evaluate.py`, `play_agent.py`), l'architecture est lue dans les poids ;
+- évaluation et gating : `--eval_every` (4 itérations ; 0 = jamais), `--eval_games` (20), `--eval_opponent` (`reference`), `--eval_reference`, `--eval_opening_plies` (4), `--eval_simulations` (= `--num_simulations`), `--gating`, `--gate_games` (30), `--gate_threshold` (0.6), `--gate_every` (2) ;
+- fichiers : `--save_path`, `--resume`, `--init_from`, `--seed`, `--compile`.
+
+#### Moteur rapide
+- **Parallélisme** : le processus principal sert de serveur GPU ; `--workers` processus CPU font avancer `--parallel_games` parties en même temps et envoient leurs positions à évaluer. Le serveur les regroupe en un seul gros lot par réseau (des centaines de positions au lieu de 8). Chaque partie suit exactement la même logique qu'en séquentiel (tests d'identité au bit près dans `tests/test_engine.py`).
+- **Inférence** (`--fp16`) : BatchNorm fusionnées dans les convolutions, poids fp16, CUDA Graphs. L'entraînement reste en fp32.
+- **Réutilisation de l'arbre** (`--reuse_tree`) : après chaque coup, le sous-arbre du coup joué devient la racine ; ses visites comptent dans `--num_simulations`, et le bruit de Dirichlet est ré-appliqué. Mesure (supervisé, 60 parties) : environ 26 % d'évaluations réseau en moins, mais à `--num_simulations` égal le joueur est un peu plus faible (score 0.40 contre un arbre neuf) ; à coût égal (135 simulations avec réutilisation contre 100 sans), il fait jeu égal (0.525). C'est donc un réglage vitesse/qualité, pas un gain gratuit : **désactivée par défaut** (comportement d'origine), `--reuse_tree` pour l'activer.
+- **Abandon calibré** (`--resign`) : un camp abandonne si la valeur de la racine reste sous le seuil pendant 3 de ses coups consécutifs ; la cible z vaut alors ±1, comme un mat. Le seuil est choisi automatiquement (le plus agressif ≤ `--resign_threshold` donnant ≤ 5 % de faux abandons) à partir des parties jouées sans abandon : toutes tant que la calibration n'est pas fiable (≥ 50 parties, ≥ 20 abandons potentiels), puis `--resign_control` = 10 % des parties. La calibration est conservée dans le `.ckpt`. Colonnes CSV : `resign_threshold`, `false_resign_rate`.
+- `--games_per_iteration` doit être au moins égal à `--parallel_games` pour occuper le GPU (sinon la fin de chaque itération tourne avec peu de parties).
+- **Progression** : pendant le self-play et chaque match, une barre indique les parties terminées, le nombre d'évaluations du réseau (qui augmente en continu : les premières parties ne finissent qu'au bout de plusieurs minutes) et, pour le self-play, l'avancement du run et sa fin estimée. Dans un terminal, la ligne se met à jour sur place ; quand la sortie est redirigée (`| tee`, fichier), une ligne est écrite toutes les 30 s.
+
+| Mesure (RTX 2050, i5-12450H, réseau 128 × 8) | Avant | Maintenant |
+|---|---|---|
+| Self-play, 200 simulations | ~131 parties/h | ~1 200 parties/h (×9) |
+| Self-play, 100 simulations + réutilisation d'arbre | — | ~3 100 parties/h |
+| Itération `quick` depuis zéro (64 × 6, 50 simulations, 64 parties) | — | ~30 s (~7 500 parties/h) |
 
 - **Entraînement par itérations** : chaque itération joue `--games_per_iteration` parties avec des poids figés, puis fait `--train_steps_per_iteration` pas de gradient (par défaut `max(1, 2 × positions_de_l'itération // batch_size)`), sur le buffer conservé d'une itération à l'autre. Viennent ensuite le gating (si activé), l'évaluation et la sauvegarde.
 - `--value_only_iterations N` : pendant les N premières itérations du lancement **qui entraînent réellement** (une itération dont le buffer est encore trop petit ne compte pas), seule la perte de valeur est rétropropagée. La tête policy est figée, mais le tronc commun apprend : les sorties de la policy peuvent donc légèrement bouger.
@@ -107,17 +150,17 @@ python train.py --num_games 100 --num_simulations 50
 - Les poids sont écrits dans `--save_path` (`saved_models/chess_agent.pt` par défaut) à la fin de chaque itération. Un checkpoint complet (poids, optimiseur, numéro de partie) est écrit à côté, en `.ckpt`.
 - `--resume` charge le `.ckpt` s'il existe, **sinon** le `.pt`. Sans `--resume`, l'entraînement repart de zéro et écrase les fichiers existants.
 - `--init_from FICHIER` démarre depuis d'autres poids (typiquement le modèle supervisé), avec un optimiseur neuf, **sans modifier ce fichier** : les résultats vont dans `--save_path`. Incompatible avec `--resume`.
-- **Évaluation** (`--eval_every N`) : toutes les N itérations, `--eval_games` parties contre chaque adversaire choisi par `--eval_opponent` :
+- **Évaluation** (`--eval_every N`) : toutes les N itérations, `--eval_games` parties (jouées en parallèle, à `--eval_simulations`) contre chaque adversaire choisi par `--eval_opponent`. Avec `--gating`, c'est **`rl_best`** (le modèle qui compte) qui est évalué, sinon le candidat ; tant que `rl_best` est identique au modèle de départ, le match contre lui (score 0.5 garanti) n'est pas joué :
   - `random` : un joueur aléatoire ;
   - `reference` : le modèle de référence, c'est-à-dire par défaut le **modèle de départ du premier lancement** (le modèle supervisé avec `--init_from`), conservé dans le `.ckpt` et donc identique après chaque `--resume` ; ou le fichier donné par `--eval_reference` ;
-  - `both` (défaut) : les deux.
+  - `both` : les deux. Défaut : `reference`.
 
   Un score > 0.5 contre la référence signifie que le RL a amélioré le modèle. Les scores sont aussi écrits dans le journal CSV (`eval_random_score`, `eval_reference_score`).
-- **Gating** (`--gating`, comme AlphaGo Zero) : le self-play est joué par le **meilleur modèle validé**, pas par le modèle en cours d'entraînement. À la fin de chaque itération, le candidat affronte ce meilleur modèle sur `--gate_games` parties. S'il atteint `--gate_threshold`, il doit encore faire au moins 0.5 contre le **modèle de départ** (l'ancre, conservée dans le `.ckpt` au fil des reprises) sur `--gate_games` parties. Seulement alors il devient le meilleur, et ses poids sont écrits dans `<save_path>_best.pt` (par exemple `saved_models/rl_best.pt`). Ce fichier est écrit dès le début du run (avec le modèle de départ), puis à chaque promotion : c'est lui qu'il faut utiliser pour jouer ou évaluer.
+- **Gating** (`--gating`, comme AlphaGo Zero) : le self-play est joué par le **meilleur modèle validé**, pas par le modèle en cours d'entraînement. Toutes les `--gate_every` itérations d'entraînement, le candidat affronte ce meilleur modèle sur `--gate_games` parties. S'il atteint `--gate_threshold`, il doit encore faire au moins 0.5 contre le **modèle de départ** (l'ancre, conservée dans le `.ckpt` au fil des reprises) sur `--gate_games` parties. Seulement alors il devient le meilleur, et ses poids sont écrits dans `<save_path>_best.pt` (par exemple `saved_models/rl_best.pt`). Ce fichier est écrit dès le début du run (avec le modèle de départ), puis à chaque promotion : c'est lui qu'il faut utiliser pour jouer ou évaluer.
   - Pourquoi 30 parties et 0.6 ? Avec 20 parties et 0.55, un candidat de même force était promu environ une fois sur trois, et un candidat plus faible (score réel 0.45) encore environ une fois sur six : les promotions chanceuses s'accumulaient. Avec 30 parties et 0.6, ces taux tombent à environ 12 % et 3 %, et le contrôle contre l'ancre empêche de dériver sous le modèle de départ. Le risque n'est pas nul pour autant : c'est un test statistique.
-  - Coût : `--gate_games` parties par itération, et autant en plus quand le seuil est atteint. Colonnes CSV : `gate_score`, `anchor_score`, `promoted`.
+  - Coût : `--gate_games` parties toutes les `--gate_every` itérations, et autant en plus quand le seuil est atteint. Colonnes CSV : `gate_score`, `anchor_score`, `promoted`.
 - Le replay buffer n'est pas sauvegardé : il repart vide à chaque lancement.
-- Un journal CSV (une ligne par partie) est écrit dans `logs/`. Les informations d'itération (`train_steps`, `value_only`, pertes, scores) sont sur la dernière ligne de chaque itération.
+- Un journal CSV (une ligne par partie) est écrit dans `logs/`. Les informations d'itération (`train_steps`, `value_only`, pertes, scores, `resign_threshold`, `false_resign_rate`) sont sur la dernière ligne de chaque itération. Les parties d'une itération étant jouées en parallèle, la colonne `seconds` est la durée moyenne par partie de la phase de self-play.
 - `--use_material_rewards` : pour les parties coupées par `--max_steps` (issue inconnue), la cible vaut `z = tanh(0.2 × différence de matériel en pions)` au lieu de 0. Une nulle réellement survenue vaut toujours 0. Dans nos essais courts, ce flag n'a pas amélioré les résultats (plus de nulles par répétition qu'avec la valeur par défaut) : à réserver à l'expérimentation.
 
 ### Pré-entraînement supervisé
@@ -132,16 +175,16 @@ python train_supervised.py --pgn_path data/games.pgn --epochs 3 --batch_size 256
 - Seul le `.pt` est écrit. Pour enchaîner sur le self-play, utilisez `--init_from`, qui suivra les progrès par rapport au modèle supervisé :
   ```bash
   python train_supervised.py --save_path saved_models/supervised.pt
-  python train.py --init_from saved_models/supervised.pt --save_path saved_models/rl.pt --num_games 1000 --num_simulations 200 --value_only_iterations 4 --gating
+  python train.py --preset finetune --init_from saved_models/supervised.pt --save_path saved_models/rl.pt
   ```
-- **Pourquoi ces réglages ?** Lancé avec un lr de 1e-3, en entraînant la policy dès les deux premières parties, le RL dégrade le modèle supervisé (score d'environ 0.15 contre lui sur un run de 950 parties). La policy apprend par cœur les quelques parties disponibles et perd ce qu'elle avait appris des parties humaines. Le modèle dégradé produit ensuite lui-même ses données. Le lr de 1e-4, la phase « valeur seule » (entraîner la valeur sur le self-play améliore le modèle, contrairement à la policy au début) et le gating évitent cette spirale. Une amélioration réelle par rapport au supervisé demande en revanche beaucoup de parties (des milliers).
+- **Pourquoi ces réglages ?** Lancé avec un lr de 1e-3, en entraînant la policy dès les deux premières parties, le RL dégrade le modèle supervisé (score d'environ 0.15 contre lui sur un run de 950 parties). La policy apprend par cœur les quelques parties disponibles et perd ce qu'elle avait appris des parties humaines. Le modèle dégradé produit ensuite lui-même ses données. Le lr de 1e-4 et le gating (avec contrôle contre l'ancre) évitent cette spirale. La phase « valeur seule » reste disponible (`--value_only_iterations`), mais elle n'a pas aidé dans le run du 27/11 (score d'environ 0.30 contre le supervisé) : le préréglage `finetune` ne l'utilise pas. Une amélioration réelle par rapport au supervisé demande en revanche beaucoup de parties (des milliers).
 
 ### Évaluation
 ```bash
 python evaluate.py --model_a saved_models/chess_agent.pt --opponent random --games 10
 python evaluate.py --model_a nouveau.pt --opponent model --model_b ancien.pt --games 20
 ```
-Les parties se jouent par paires : chaque paire part d'une même ouverture aléatoire de `--opening_plies` demi-coups (4 par défaut), A ayant les Blancs puis les Noirs. Sans cela, deux agents MCTS déterministes (température 0, sans bruit) rejoueraient toujours les deux mêmes parties. Le score vaut `(victoires + 0.5 × nulles) / parties`. Autres options : `--num_simulations` (30), `--max_plies` (300, au-delà : nulle), `--seed`, `--compile`.
+Les parties se jouent par paires : chaque paire part d'une même ouverture aléatoire de `--opening_plies` demi-coups (4 par défaut), A ayant les Blancs puis les Noirs. Sans cela, deux agents MCTS déterministes (température 0, sans bruit) rejoueraient toujours les deux mêmes parties. Le score vaut `(victoires + 0.5 × nulles) / parties`. Autres options : `--num_simulations` (30), `--max_plies` (300, au-delà : nulle), `--seed`, `--compile`, `--workers` (parties jouées en parallèle ; 0 = séquentiel), `--parallel_games` (64), `--fp16`/`--no-fp16`, `--reuse_tree` (désactivé par défaut).
 
 ---
 

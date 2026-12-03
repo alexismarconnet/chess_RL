@@ -21,6 +21,10 @@ class ReplayBuffer:
         probs = policy[idx].astype(np.float16)
         self.buffer.append((state.astype(np.float16), idx, probs, float(value)))
 
+    def push_sparse(self, state: np.ndarray, idx: np.ndarray, probs: np.ndarray, value: float):
+        """Ajoute une transition dont pi est déjà creuse (idx int16, probs float16), comme push() la stocke."""
+        self.buffer.append((state.astype(np.float16), idx, probs, float(value)))
+
     def sample(self, batch_size: int, device: torch.device):
         """Tire un mini-lot aléatoire et le convertit en tenseurs PyTorch (états, pi dense, z)."""
         batch = random.sample(self.buffer, batch_size)

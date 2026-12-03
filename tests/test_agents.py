@@ -213,7 +213,8 @@ def test_train_main_value_only_counting_and_best_file(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", [
         "train.py", "--num_games", "3", "--games_per_iteration", "1", "--max_steps", "4",
         "--batch_size", "8", "--num_simulations", "2", "--value_only_iterations", "1",
-        "--gating", "--gate_games", "2", "--gate_threshold", "1.01", "--eval_every", "0",
+        "--gating", "--gate_games", "2", "--gate_threshold", "1.01", "--gate_every", "1", "--eval_every", "0",
+        "--blocks", "1", "--channels", "16", "--workers", "2", "--parallel_games", "2", "--no-resign",
         "--save_path", str(tmp_path / "rl.pt"), "--seed", "0",
     ])
     train.main()

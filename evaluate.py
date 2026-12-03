@@ -3,18 +3,13 @@ import random
 import numpy as np
 import torch
 import chess
-from environment import ChessEnvironment, get_outcome
+from environment import get_outcome
 from agent import MCTSAgent, RandomAgent
+from engine.mcts import run_sync
+from engine.games import match_game
+from training.trainer import sync_player, sync_evaluator
 
 DEFAULT_MODEL_PATH = "saved_models/chess_agent.pt"
-
-
-def choose_move(agent, board: chess.Board) -> chess.Move:
-    """Coup d'évaluation : MCTS déterministe (température 0, sans bruit), sinon select_action."""
-    if isinstance(agent, MCTSAgent):
-        move, _ = agent.get_action_and_policy(board, temperature=0.0, add_noise=False)
-        return move
-    return agent.select_action(board)
 
 
 def make_opening(plies: int, rng: random.Random) -> list:
@@ -34,50 +29,68 @@ def make_opening(plies: int, rng: random.Random) -> list:
             return moves
 
 
-def play_game(white, black, max_plies: int = 300, opening=None) -> str:
+def play_game(white, black, max_plies: int = 300, opening=None, reuse_tree: bool = False) -> str:
     """
     Joue une partie et renvoie "1-0", "0-1" ou "1/2-1/2" (nulle si max_plies est atteint).
-    `opening` : liste de coups joués d'office avant que les agents prennent la main
-    (non comptés dans max_plies).
+    Les agents MCTS jouent de façon déterministe (température 0, sans bruit) ; les autres via select_action.
+    `opening` : liste de coups joués d'office avant que les agents prennent la main (non comptés dans max_plies).
+    `reuse_tree` : chaque agent MCTS réutilise son arbre entre ses coups.
     """
-    env = ChessEnvironment()
-    env.reset()
-    for move in opening or []:
-        env.step(move)
-    for _ in range(max_plies):
-        player = white if env.board.turn == chess.WHITE else black
-        move = choose_move(player, env.board)
-        if move is None:
-            break
-        _, _, done, info = env.step(move)
-        if done:
-            result = info["result"]
-            if result == "white_win":
-                return "1-0"
-            if result == "black_win":
-                return "0-1"
-            return "1/2-1/2"
-    return "1/2-1/2"
+    return run_sync(match_game(sync_player(white), sync_player(black), opening=opening, max_plies=max_plies,
+                               reuse_tree=reuse_tree), sync_evaluator)
+
+
+def _player_spec(agent, name):
+    """Description d'un joueur pour le moteur parallèle (None si l'agent n'y est pas pris en charge)."""
+    from engine.parallel import RANDOM_PLAYER, mcts_player_spec
+    if isinstance(agent, MCTSAgent):
+        return mcts_player_spec(name, agent.search_config())
+    if isinstance(agent, RandomAgent):
+        return RANDOM_PLAYER
+    return None
 
 
 def play_match(agent_a, agent_b, num_games: int, max_plies: int = 300, opening_plies: int = 4,
-               rng: random.Random = None, verbose: bool = False) -> dict:
+               rng: random.Random = None, verbose: bool = False, runner=None, reuse_tree: bool = False,
+               progress=None) -> dict:
     """
     Fait jouer `num_games` parties entre A et B, par paires : chaque paire part d'une même ouverture
     aléatoire de `opening_plies` demi-coups, A ayant les Blancs dans la première partie et les Noirs
     dans la seconde. Sans ouverture, deux agents déterministes (MCTS à température 0) rejoueraient
     toujours les deux mêmes parties.
+    - `runner` (engine.parallel.ParallelRunner ou SequentialRunner) : parties jouées par ce moteur
+      (en parallèle pour ParallelRunner) ; sans runner, une par une dans ce processus.
+    - `reuse_tree` : chaque agent MCTS réutilise son arbre entre ses coups.
+    - `progress(parties finies, évaluations)` : indicateur d'avancement (engine.progress.Progress).
     Renvoie {"wins", "draws", "losses", "score"} du point de vue de A (score = (V + 0.5 N) / parties).
     """
     rng = rng or random.Random()
-    wins = draws = losses = 0
+    openings, colors = [], []
     opening = []
     for g in range(num_games):
         a_is_white = (g % 2 == 0)
         if a_is_white:
             opening = make_opening(opening_plies, rng)
-        white, black = (agent_a, agent_b) if a_is_white else (agent_b, agent_a)
-        result = play_game(white, black, max_plies=max_plies, opening=opening)
+        openings.append(opening)
+        colors.append(a_is_white)
+
+    spec_a, spec_b = _player_spec(agent_a, "A"), _player_spec(agent_b, "B")
+    if runner is not None and spec_a is not None and spec_b is not None:
+        from engine.parallel import match_spec
+        specs = [match_spec(spec_a if w else spec_b, spec_b if w else spec_a, o, max_plies, reuse_tree)
+                 for o, w in zip(openings, colors)]
+        nets = {name: agent.net for name, agent in (("A", agent_a), ("B", agent_b)) if isinstance(agent, MCTSAgent)}
+        results = runner.run(specs, nets, progress=progress)
+    else:
+        results = []
+        for o, w in zip(openings, colors):
+            results.append(play_game(agent_a if w else agent_b, agent_b if w else agent_a, max_plies=max_plies,
+                                     opening=o, reuse_tree=reuse_tree))
+            if progress is not None:
+                progress(len(results))
+
+    wins = draws = losses = 0
+    for g, (result, a_is_white, opening) in enumerate(zip(results, colors, openings)):
         if result == "1/2-1/2":
             draws += 1
         elif (result == "1-0") == a_is_white:
@@ -104,6 +117,13 @@ def main():
                         help="Demi-coups aléatoires d'ouverture, communs à chaque paire de parties (0 = aucun).")
     parser.add_argument("--seed", type=int, default=None, help="Graine aléatoire.")
     parser.add_argument("--compile", action="store_true", help="Utiliser torch.compile.")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="Processus CPU du moteur parallèle (défaut : automatique ; 0 = parties une par une).")
+    parser.add_argument("--parallel_games", type=int, default=64, help="Parties jouées simultanément.")
+    parser.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=True,
+                        help="Inférence rapide en fp16 (moteur parallèle, GPU). --no-fp16 : calcul fp32 exact.")
+    parser.add_argument("--reuse_tree", action=argparse.BooleanOptionalAction, default=False,
+                        help="Chaque agent réutilise son arbre MCTS d'un coup à l'autre.")
     args = parser.parse_args()
 
     if args.seed is not None:
@@ -124,8 +144,22 @@ def main():
         if not agent_b.load(args.model_b):
             parser.error(f"Modèle B introuvable : {args.model_b}")
 
-    stats = play_match(agent_a, agent_b, args.games, max_plies=args.max_plies,
-                       opening_plies=args.opening_plies, rng=random.Random(args.seed), verbose=True)
+    # Workers lancés une fois les modèles chargés (une erreur d'argument ne laisse aucun processus derrière elle)
+    runner = None
+    if args.workers != 0:
+        from engine.parallel import ParallelRunner
+        runner = ParallelRunner(workers=args.workers, parallel_games=args.parallel_games, seed=args.seed,
+                                fp16=args.fp16)
+    from engine.progress import Progress
+    bar = Progress("Match", args.games)
+    try:
+        stats = play_match(agent_a, agent_b, args.games, max_plies=args.max_plies,
+                           opening_plies=args.opening_plies, rng=random.Random(args.seed), verbose=True,
+                           runner=runner, reuse_tree=args.reuse_tree, progress=bar)
+    finally:
+        bar.close()
+        if runner is not None:
+            runner.close()
     print(f"\nA : {stats['wins']} V / {stats['draws']} N / {stats['losses']} D | score = {stats['score']:.3f}")
 
 

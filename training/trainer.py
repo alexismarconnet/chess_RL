@@ -1,12 +1,34 @@
-import math
 import random
+import numpy as np
 import torch
 import torch.optim as optim
-import chess
-from environment import ChessEnvironment, material_diff_pawns
+from environment import ChessEnvironment
+from environment.board_encoder import decode_compact
 from agent.mcts_agent import MCTSAgent
+from engine.mcts import SearchResult, run_sync
+from engine.games import selfplay_game, scripted_player
 from training.replay_buffer import ReplayBuffer
 from training.losses import compute_losses
+
+
+def sync_player(agent):
+    """Joueur séquentiel (engine.games) à partir d'un agent : recherche MCTS de l'agent, sinon son API."""
+    if isinstance(agent, MCTSAgent):
+        def player(board, temperature, add_noise, root):
+            return agent.search(board, temperature=temperature, add_noise=add_noise, rng=np.random, root=root)
+        return player
+    if hasattr(agent, "get_action_and_policy"):
+        return scripted_player(agent)
+
+    def player(board, temperature, add_noise, root):
+        return SearchResult(agent.select_action(board), None, None, 0.0)
+        yield  # noqa
+    return player
+
+
+def sync_evaluator(net, items):
+    """En séquentiel, l'identifiant de réseau d'une demande est l'agent MCTS lui-même."""
+    return net.evaluate(net, items)
 
 
 class Trainer:
@@ -51,63 +73,22 @@ class Trainer:
         return policy_loss.item(), value_loss.item()
 
     def play_self_game(self, env: ChessEnvironment, buffer: ReplayBuffer, max_steps: int = 250,
-                       temperature_moves: int = 30, random_opening=(2, 4)):
+                       temperature_moves: int = 30, random_opening=(2, 4), reuse_tree: bool = False,
+                       resign=None):
         """
-        Joue une partie de self-play et ajoute ses positions au buffer.
-        - Ouverture : entre random_opening[0] et random_opening[1] coups légaux aléatoires (non stockés).
-        - Puis MCTS avec bruit de Dirichlet ; température 1.0 pendant `temperature_moves` coups, puis 0.
-        - Cible z du point de vue du joueur au trait : ±1 en cas de mat, 0.0 pour une nulle.
-          Pour une partie tronquée (max_steps) : 0.0, ou tanh(0.2 * différence de matériel en pions)
-          si `env.use_material_rewards` est activé (seule forme de reward shaping utilisée).
+        Joue une partie de self-play (en séquentiel) et ajoute ses positions au buffer.
+        La logique de la partie est dans engine.games.selfplay_game (partagée avec le moteur parallèle) :
+        ouverture aléatoire, MCTS avec bruit de Dirichlet, température 1.0 pendant `temperature_moves`
+        coups puis 0, cibles z (±1 victoire, 0 nulle, matériel pour les parties coupées si activé).
         Renvoie (nombre de coups MCTS joués, résultat, nombre de positions ajoutées).
         """
-        state = env.reset()
-        done = False
-        info = {}
-
-        for _ in range(random.randint(*random_opening)):
-            legal_moves = env.get_legal_moves()
-            if not legal_moves:
-                break
-            state, _, done, info = env.step(random.choice(legal_moves))
-            if done:
-                break
-
-        steps = 0
-        game_history = []
-        player = getattr(self, "selfplay_agent", None) or self.agent
-
-        while not done and steps < max_steps:
-            temperature = 1.0 if steps < temperature_moves else 0.0
-            move, policy = player.get_action_and_policy(env.board, temperature=temperature, add_noise=True)
-            if move is None:
-                break
-
-            game_history.append((state, policy, env.board.turn))
-            state, _, done, info = env.step(move)
-            steps += 1
-
-        result = info.get("result", "draw") if done else "max_steps"
-        winner = None
-        if result == "white_win":
-            winner = chess.WHITE
-        elif result == "black_win":
-            winner = chess.BLACK
-
-        final_board = env.board
-        for st, pol, turn in game_history:
-            if winner is not None:
-                z = 1.0 if winner == turn else -1.0
-            elif result == "max_steps" and env.use_material_rewards:
-                # Partie coupée : issue inconnue -> estimation par le matériel.
-                # Une nulle réellement survenue reste à 0 (sinon répéter avec du matériel
-                # d'avance serait récompensé, ce qui encourage les répétitions).
-                z = math.tanh(0.2 * material_diff_pawns(final_board, turn))
-            else:
-                z = 0.0
-            buffer.push(st, pol, z)
-
-        return steps, result, len(game_history)
+        record = run_sync(selfplay_game(env, sync_player(getattr(self, "selfplay_agent", None) or self.agent),
+                                        random, max_steps=max_steps, temperature_moves=temperature_moves,
+                                        random_opening=random_opening, reuse_tree=reuse_tree, resign=resign),
+                          sync_evaluator)
+        for st, pol, z in zip(record["states"], record["policies"], record["zs"]):
+            buffer.push(decode_compact(st), pol, z)
+        return record["steps"], record["result"], len(record["states"])
 
     def reset_policy_head_optimizer_state(self) -> int:
         """

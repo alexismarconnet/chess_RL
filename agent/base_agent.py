@@ -3,7 +3,7 @@ import random
 import torch
 import numpy as np
 import chess
-from models import ChessNet, save_weights, load_weights
+from models import ChessNet, save_weights, load_weights, infer_arch, read_state_dict
 from environment.board_encoder import board_to_tensor, legal_action_map
 
 
@@ -22,6 +22,7 @@ class BaseChessAgent:
         else:
             self.device = torch.device(device)
 
+        self.compile_model = compile_model
         self.net = (model if model is not None else ChessNet()).to(self.device)
         self.net.eval()
         # torch.compile est paresseux : les éventuelles erreurs apparaissent au premier forward,
@@ -61,9 +62,18 @@ class BaseChessAgent:
         """Charge des poids (tout format produit par le projet). Renvoie False si le fichier n'existe pas."""
         if not os.path.exists(path):
             return False
+        arch = infer_arch(read_state_dict(path, device="cpu"))
+        if arch != {"num_blocks": self.net.num_blocks, "hidden_dim": self.net.hidden_dim}:
+            self.set_net(ChessNet(**arch))   # le fichier fixe l'architecture (ex : petit réseau entraîné de zéro)
         load_weights(self.net, path, device=self.device)
         self.net.eval()
         return True
+
+    def set_net(self, net: torch.nn.Module):
+        """Remplace le réseau de l'agent (même appareil, même option torch.compile)."""
+        self.net = net.to(self.device)
+        self.net.eval()
+        self.model = torch.compile(self.net) if self.compile_model else self.net
 
 
 class RandomAgent:

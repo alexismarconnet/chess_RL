@@ -16,6 +16,56 @@ _UNDERPROMO_PER_COLOR = 72
 _UNDERPROMO_INDEX = {chess.KNIGHT: 0, chess.BISHOP: 1, chess.ROOK: 2}
 
 
+# Encodage compact d'une position (17 entiers) : exactement l'information du tenseur d'entrée.
+#   [0:12]  bitboards des pièces (Blancs P N B R Q K, puis Noirs), en int64 (bits = cases a1..h8)
+#   [12]    trait (1 = Blancs)          [13] nombre de droits de roque restants (0..4)
+#   [14]    case de prise en passant légale, ou -1
+#   [15]    compteur des 50 coups       [16] répétition (1 si la position est déjà apparue)
+# Sert à transmettre les positions entre processus (environ 140 octets au lieu de 4,4 Ko).
+COMPACT_SIZE = 17
+_SHIFTS = np.arange(64, dtype=np.int64)
+
+
+def encode_position(board: chess.Board):
+    """
+    Renvoie (clé, encodage compact) d'une position.
+    La clé contient tout ce dont dépendent l'entrée du réseau ET les coups légaux
+    (pièces, trait, droits de roque exacts, prise en passant légale, compteur des 50 coups,
+    répétition) : deux positions de même clé ont le même tenseur et les mêmes coups légaux.
+    """
+    rep = board.is_repetition(2)
+    ep = board.ep_square if (board.ep_square is not None and board.has_legal_en_passant()) else -1
+    castling = (board.has_kingside_castling_rights(chess.WHITE) + board.has_queenside_castling_rights(chess.WHITE)
+                + board.has_kingside_castling_rights(chess.BLACK) + board.has_queenside_castling_rights(chess.BLACK))
+    masks = [board.pieces_mask(pt, color) for color in (chess.WHITE, chess.BLACK) for pt in PIECE_TYPES]
+    compact = np.empty(COMPACT_SIZE, dtype=np.int64)
+    compact[:12] = np.array(masks, dtype=np.uint64).view(np.int64)
+    compact[12] = int(board.turn == chess.WHITE)
+    compact[13] = castling
+    compact[14] = ep
+    compact[15] = board.halfmove_clock
+    compact[16] = int(rep)
+    key = (board._transposition_key(), board.halfmove_clock, rep)
+    return key, compact
+
+
+def decode_compact(compact: np.ndarray) -> np.ndarray:
+    """Encodage(s) compact(s) (N, 17) ou (17,) -> tenseur(s) float32 (N, 17, 8, 8) ou (17, 8, 8)."""
+    single = compact.ndim == 1
+    c = np.atleast_2d(compact)
+    n = c.shape[0]
+    out = np.zeros((n, NUM_PLANES, 64), dtype=np.float32)
+    out[:, :12] = (c[:, :12, None] >> _SHIFTS) & 1
+    out[:, 12] = c[:, 12:13]
+    out[:, 13] = c[:, 13:14] * 0.25
+    rows = np.flatnonzero(c[:, 14] >= 0)
+    out[rows, 14, c[rows, 14]] = 1.0
+    out[:, 15] = (np.minimum(c[:, 15], 100) / 100.0)[:, None]
+    out[:, 16] = c[:, 16:17]
+    out = out.reshape(n, NUM_PLANES, 8, 8)
+    return out[0] if single else out
+
+
 def board_to_tensor(board: chess.Board) -> np.ndarray:
     """
     Convertit un objet chess.Board en un tenseur 3D (NUM_PLANES, 8, 8) de type float32.
@@ -26,48 +76,14 @@ def board_to_tensor(board: chess.Board) -> np.ndarray:
     - Canal 14       : Case de prise en passant (1.0 sur la case si une prise en passant est légale)
     - Canal 15       : Compteur des 50 coups (halfmove_clock / 100, plafonné à 1.0)
     - Canal 16       : Répétition (1.0 si la position est déjà apparue au moins une fois)
+    (Construit à partir des bitboards via l'encodage compact.)
     """
-    tensor = np.zeros((NUM_PLANES, 8, 8), dtype=np.float32)
-
-    # Canaux de pièces (0 à 11)
-    for sq, piece in board.piece_map().items():
-        piece_idx = PIECE_TYPES.index(piece.piece_type)
-        channel = piece_idx if piece.color == chess.WHITE else 6 + piece_idx
-        tensor[channel, chess.square_rank(sq), chess.square_file(sq)] = 1.0
-
-    # Canal du tour (12)
-    if board.turn == chess.WHITE:
-        tensor[12, :, :] = 1.0
-
-    # Canal des droits de roque (13)
-    castling_val = 0.0
-    for color in (chess.WHITE, chess.BLACK):
-        if board.has_kingside_castling_rights(color):
-            castling_val += 0.25
-        if board.has_queenside_castling_rights(color):
-            castling_val += 0.25
-    tensor[13, :, :] = castling_val
-
-    # Canal en passant (14) : uniquement si la prise est réellement légale
-    if board.ep_square is not None and board.has_legal_en_passant():
-        tensor[14, chess.square_rank(board.ep_square), chess.square_file(board.ep_square)] = 1.0
-
-    # Canal du compteur des 50 coups (15)
-    tensor[15, :, :] = min(board.halfmove_clock, 100) / 100.0
-
-    # Canal de répétition (16)
-    if board.is_repetition(2):
-        tensor[16, :, :] = 1.0
-
-    return tensor
+    return decode_compact(encode_position(board)[1])
 
 
-def position_key(board: chess.Board) -> str:
-    """
-    Clé de cache d'une position : FEN + indicateur de répétition
-    (le FEN ne contient pas l'historique, alors que le canal 16 en dépend).
-    """
-    return f"{board.fen()}|{int(board.is_repetition(2))}"
+def position_key(board: chess.Board):
+    """Clé de cache d'une position (voir encode_position)."""
+    return encode_position(board)[0]
 
 
 def move_to_action(move: chess.Move) -> int:
