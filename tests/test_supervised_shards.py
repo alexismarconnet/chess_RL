@@ -22,6 +22,8 @@ GAMES = [
     '[Event "c"]\n[Result "0-1"]\n\n1. e4 e5 2. Ke3 Nc6 0-1\n\n',
     # nulle, 4 demi-coups
     '[Event "d"]\n[Result "1/2-1/2"]\n\n1. Nf3 Nf6 2. Ng1 Ng8 1/2-1/2\n\n',
+    # perte au temps : exclue (le résultat ne reflète pas la position)
+    '[Event "e"]\n[Result "0-1"]\n[Termination "Time forfeit"]\n\n1. e4 e5 2. Nf3 0-1\n\n',
 ]
 PGN = "".join(GAMES)
 
@@ -38,12 +40,12 @@ def write_inputs(tmp_path):
 def expected_samples():
     """(tenseur, action, z) attendus, partie par partie, en rejouant les PGN directement."""
     out = []
-    for text, n_keep in zip(GAMES, [7, 0, 2, 4]):
+    for text, n_keep in zip(GAMES, [7, 0, 2, 4, 0]):
         game = chess.pgn.read_game(io.StringIO(text))
         result = {"1-0": 1, "0-1": -1, "1/2-1/2": 0}.get(game.headers["Result"])
         board = game.board()
         for move in list(game.mainline_moves())[:n_keep]:
-            out.append((board_to_tensor(board), move_to_action(move), result if board.turn == chess.WHITE else -result))
+            out.append((board_to_tensor(board), move_to_action(move, board.turn), result if board.turn == chess.WHITE else -result))
             board.push(move)
     return out
 
@@ -62,6 +64,8 @@ def test_prepare_shards_content(tmp_path, source):
     meta, (compact, action, z) = read_all(out)
     expected = expected_samples()
     assert meta["games"] == 3 and meta["rejected"]["no_result"] == 1 and meta["truncated_games"] == 1
+    assert meta["rejected"]["termination"] == 1 and meta["encoding_version"] == 2
+    assert meta["rejected_terminations"] == {"Time forfeit": 1}
     assert meta["shard_sizes"] == [5, 5, 3] and meta["train_positions"] == len(expected) == 13
     assert meta["val_positions"] == 0
     assert np.array_equal(decode_compact(compact), np.stack([e[0] for e in expected]))
@@ -94,7 +98,7 @@ def shards_for_training(tmp_path):
 
 def run_args(data_dir, save_path, *extra):
     return ["--data_dir", data_dir, "--save_path", save_path, "--device", "cpu", "--blocks", "1", "--channels", "8",
-            "--epochs", "2", "--batch_size", "8", "--mix_shards", "2", "--warmup_steps", "3", *extra]
+            "--epochs", "2", "--batch_size", "8", "--mix_shards", "2", "--warmup_steps", "3", "--no-strength_eval", *extra]
 
 
 def test_train_from_shards_and_resume_is_exact(tmp_path, monkeypatch):
@@ -147,3 +151,33 @@ def test_pgn_mode_still_works(tmp_path):
     save = str(tmp_path / "pgn_mode.pt")
     ts.train_supervised(["--pgn_path", pgn, "--save_path", save, "--epochs", "1", "--fresh", "--val_fraction", "0"])
     assert os.path.exists(save)
+
+
+def test_old_encoding_shards_are_refused(tmp_path, capsys):
+    import json
+    data = shards_for_training(tmp_path)
+    meta_path = os.path.join(data, "meta.json")
+    meta = json.load(open(meta_path))
+    meta["encoding_version"] = 1
+    json.dump(meta, open(meta_path, "w"))
+    assert ts.train_supervised(run_args(data, str(tmp_path / "old.pt"))) is None
+    assert "Reconvertissez" in capsys.readouterr().out
+
+
+def test_best_model_is_saved_with_validation(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    pgn, _ = write_inputs(tmp_path)
+    big = tmp_path / "big.pgn"
+    big.write_text("".join(g.replace('[Event "', f'[Event "{i}') for i in range(8) for g in GAMES))
+    data = str(tmp_path / "val_shards")
+    meta = prepare([str(big)], data, workers=2, shard_size=20, val_every=3, quiet=True)
+    assert meta["val_positions"] > 0
+    save = str(tmp_path / "with_val.pt")
+    assert ts.train_supervised(run_args(data, save)) is not None
+    assert os.path.exists(ts.best_path_for(save))
+
+
+def test_overfitting_detection():
+    assert not ts.overfitting([(0.9, 0.8), (0.8, 0.7), (0.7, 0.6)])
+    assert ts.overfitting([(0.9, 0.6), (0.8, 0.65), (0.7, 0.7)])
+    assert not ts.overfitting([(0.9, 0.6), (0.8, 0.65)])

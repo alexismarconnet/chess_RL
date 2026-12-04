@@ -3,6 +3,7 @@ import chess
 import numpy as np
 from agent import RandomAgent, GreedyAgent, EpsilonGreedyAgent, UCBAgent, MCTSAgent
 from models import ChessNet
+from environment.board_encoder import encode_position
 from training import ReplayBuffer, Trainer
 from environment import ChessEnvironment
 from environment.board_encoder import NUM_ACTIONS
@@ -37,13 +38,17 @@ def test_mcts_policy_generation():
     assert np.isclose(np.sum(policy), 1.0, atol=1e-5)
 
 
+def start_compact():
+    return encode_position(chess.Board())[1]
+
+
 def test_replay_buffer_roundtrip():
     env = ChessEnvironment()
     buffer = ReplayBuffer(capacity=100)
     state = env.reset()
     policy = np.zeros(NUM_ACTIONS, dtype=np.float32)
     policy[[796, 1060]] = [0.25, 0.75]
-    buffer.push(state, policy, 0.5)
+    buffer.push(start_compact(), policy, 0.5)
     states, pis, zs = buffer.sample(1, "cpu")
     assert states.shape == (1, *state.shape)
     assert np.allclose(states[0].numpy(), state)
@@ -57,11 +62,11 @@ def test_trainer_step():
     buffer = ReplayBuffer(capacity=100)
     trainer = Trainer(agent, lr=1e-3)
 
-    state = env.reset()
+    env.reset()
     policy = np.zeros(NUM_ACTIONS, dtype=np.float32)
     policy[0] = 1.0
-    buffer.push(state, policy, 1.0)
-    buffer.push(state, policy, -1.0)
+    buffer.push(start_compact(), policy, 1.0)
+    buffer.push(start_compact(), policy, -1.0)
 
     p_loss, v_loss = trainer.train_step(buffer, batch_size=2)
     assert p_loss >= 0.0 and v_loss >= 0.0
@@ -117,7 +122,7 @@ def test_material_target_not_given_to_real_draws():
     trainer.agent = agent
     steps, result, positions = trainer.play_self_game(env, buffer, max_steps=50, random_opening=(0, 0))
     assert result == "draw_repetition" and positions == 8
-    assert all(entry[3] == 0.0 for entry in buffer.buffer)
+    assert all(z == 0.0 for z in buffer.zs[:len(buffer)])
 
 
 def test_material_target_used_for_truncated_games():
@@ -128,7 +133,7 @@ def test_material_target_used_for_truncated_games():
     trainer.agent = agent
     _, result, _ = trainer.play_self_game(env, buffer, max_steps=2, random_opening=(0, 0))
     assert result == "max_steps"
-    z_white, z_black = (entry[3] for entry in buffer.buffer)
+    z_white, z_black = buffer.zs[:2]
     assert np.isclose(z_white, np.tanh(0.2 * 9)) and np.isclose(z_black, -np.tanh(0.2 * 9))
 
 
@@ -156,13 +161,11 @@ def test_paired_openings_are_color_fair():
 
 
 def _filled_buffer(n=8):
-    env = ChessEnvironment()
     buffer = ReplayBuffer(capacity=100)
-    state = env.reset()
     policy = np.zeros(NUM_ACTIONS, dtype=np.float32)
     policy[796] = 1.0
     for i in range(n):
-        buffer.push(state, policy, 1.0 if i % 2 else -1.0)
+        buffer.push(start_compact(), policy, 1.0 if i % 2 else -1.0)
     return buffer
 
 
@@ -170,11 +173,11 @@ def test_value_only_step_leaves_policy_head_untouched():
     import torch
     agent = MCTSAgent(num_simulations=4, model=small_net(), device="cpu")
     trainer = Trainer(agent, lr=1e-2)
-    policy_before = agent.net.policy_fc.weight.detach().clone()
+    policy_before = agent.net.policy_conv2.weight.detach().clone()
     value_before = agent.net.value_fc2.weight.detach().clone()
     trainer.train_step(_filled_buffer(), batch_size=8, policy_weight=0.0)
     # Seule la décroissance de poids d'AdamW (lr * 1e-4) touche la tête policy : négligeable
-    assert torch.allclose(agent.net.policy_fc.weight, policy_before, atol=1e-5)
+    assert torch.allclose(agent.net.policy_conv2.weight, policy_before, atol=1e-5)
     assert not torch.allclose(agent.net.value_fc2.weight, value_before)
 
 
@@ -189,11 +192,10 @@ def test_selfplay_agent_plays_the_games():
     assert positions == 2 and [m.uci() for m in env.board.move_stack] == ["e2e4", "e7e5"]
 
 
-def test_gate_and_lr_rules():
-    from train import gate_passes, anchor_passes, resolve_lr
-    assert gate_passes(0.6, 0.6) and gate_passes(0.8, 0.6)
-    assert not gate_passes(0.5, 0.6)  # un agent identique (score 0.5) n'est jamais promu
-    assert anchor_passes(0.5) and not anchor_passes(0.45)
+def test_lr_rules():
+    from train import lr_at, resolve_lr
+    assert lr_at(1e-3, 0.0, True, 0.1) == 1e-3 and abs(lr_at(1e-3, 1.0, True, 0.1) - 1e-4) < 1e-12
+    assert abs(lr_at(1e-3, 0.5, True, 0.1) - 5.5e-4) < 1e-12 and lr_at(1e-3, 0.7, False, 0.1) == 1e-3
     assert resolve_lr(None, "supervised.pt") == 1e-4
     assert resolve_lr(None, None) == 1e-3
     assert resolve_lr(3e-4, "supervised.pt") == 3e-4
@@ -212,10 +214,10 @@ def test_train_main_value_only_counting_and_best_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", [
         "train.py", "--num_games", "3", "--games_per_iteration", "1", "--max_steps", "4",
-        "--batch_size", "8", "--num_simulations", "2", "--value_only_iterations", "1",
-        "--gating", "--gate_games", "2", "--gate_threshold", "1.01", "--gate_every", "1", "--eval_every", "0",
+        "--batch_size", "8", "--num_simulations", "2", "--value_only_iterations", "1", "--full_search_fraction", "1",
+        "--gating", "--gate_batch", "2", "--gate_max_games", "2", "--gate_every", "1", "--eval_every", "0",
         "--blocks", "1", "--channels", "16", "--workers", "2", "--parallel_games", "2", "--no-resign",
-        "--save_path", str(tmp_path / "rl.pt"), "--seed", "0",
+        "--save_path", str(tmp_path / "rl.pt"), "--seed", "0", "--no-strength_eval",
     ])
     train.main()
     assert (tmp_path / "rl_best.pt").exists()
@@ -234,10 +236,9 @@ def test_policy_head_optimizer_reset_after_value_only_phase():
     """
     import copy
     import torch
-    buffer = _filled_buffer(16)
+    buffer = ReplayBuffer(capacity=100)
     for i in range(16):  # pi variées pour que la tête policy ait un vrai gradient
-        buffer.buffer[i] = (buffer.buffer[i][0], np.array([796 + i], dtype=np.int16),
-                            np.array([1.0], dtype=np.float16), buffer.buffer[i][3])
+        buffer.push_sparse(start_compact(), np.array([796 + i]), np.array([1.0]), 1.0 if i % 2 else -1.0)
 
     agent = MCTSAgent(num_simulations=2, model=small_net(), device="cpu")
     trainer = Trainer(agent, lr=1e-3)
@@ -253,9 +254,9 @@ def test_policy_head_optimizer_reset_after_value_only_phase():
     fresh = Trainer(fresh_agent, lr=1e-3)
 
     def policy_step(tr):
-        before = tr.agent.net.policy_fc.weight.detach().clone()
+        before = tr.agent.net.policy_conv2.weight.detach().clone()
         random.seed(123)
         tr.train_step(buffer, batch_size=8, policy_weight=1.0)
-        return tr.agent.net.policy_fc.weight.detach() - before
+        return tr.agent.net.policy_conv2.weight.detach() - before
 
     assert torch.allclose(policy_step(trainer), policy_step(fresh), atol=1e-7)

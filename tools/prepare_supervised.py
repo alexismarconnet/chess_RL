@@ -4,7 +4,8 @@ en shards binaires pour `train_supervised.py --data_dir` (format : training/shar
 
     python -m tools.prepare_supervised data/lichess_elite_*.zip --out data/shards/elite
 
-- Toutes les parties terminées (1-0, 0-1, 1/2-1/2) sont gardées, sans filtre de niveau ni de cadence.
+- Les parties terminées (1-0, 0-1, 1/2-1/2) sont gardées, sans filtre de niveau ni de cadence, sauf celles
+  dont la terminaison fausse le résultat (perte au temps, abandon, infraction : training/shards.py).
   Une partie dont un coup est illégal ou illisible est coupée juste avant ce coup.
 - Chaque position donne : encodage compact (17 int64), coup joué (int16), résultat vu du joueur au trait (int8).
 - Une partie sur `--val_every` (choisie selon le hash de son texte, donc stable) va dans le shard « val ».
@@ -12,6 +13,7 @@ en shards binaires pour `train_supervised.py --data_dir` (format : training/shar
 """
 import argparse
 import io
+import re
 import logging
 import os
 import sys
@@ -23,9 +25,9 @@ from multiprocessing import Pool
 import numpy as np
 import chess
 import chess.pgn
-from environment.board_encoder import COMPACT_SIZE, encode_position, move_to_action
+from environment.board_encoder import COMPACT_SIZE, ENCODING_VERSION, encode_position, move_to_action
 from engine.progress import Progress, format_duration
-from training.shards import FIELDS, META_FILE, write_meta, write_shard
+from training.shards import FIELDS, META_FILE, excluded_termination, write_meta, write_shard
 
 RESULTS = {"1-0": 1, "0-1": -1, "1/2-1/2": 0}
 CHUNK_GAMES = 256
@@ -86,8 +88,20 @@ def _init_worker():
     logging.getLogger("chess.pgn").setLevel(logging.CRITICAL)   # erreurs comptées, pas affichées
 
 
+TERMINATION_PREFIX = "termination:"
+
+
+def termination_of(text: bytes) -> str:
+    """Valeur de l'en-tête Termination d'une partie PGN (texte brut), "?" si absente."""
+    match = re.search(rb'\[Termination "([^"]*)"\]', text)
+    return match.group(1).decode("utf-8", errors="replace") if match else "?"
+
+
 def game_samples(text: bytes):
-    """(liste de (compact, action, z), statut) ; statut : "ok", "truncated", "no_result", "unreadable", "empty"."""
+    """
+    (liste de (compact, action, z), statut) ;
+    statut : "ok", "truncated", "no_result", "termination", "unreadable", "empty".
+    """
     try:
         game = chess.pgn.read_game(io.StringIO(text.decode("utf-8", errors="ignore")))
     except Exception:
@@ -97,6 +111,8 @@ def game_samples(text: bytes):
     result = RESULTS.get(game.headers.get("Result", "*"))
     if result is None:
         return [], "no_result"
+    if excluded_termination(game.headers):
+        return [], "termination"
     status = "truncated" if game.errors else "ok"
     samples = []
     try:
@@ -106,7 +122,7 @@ def game_samples(text: bytes):
                 status = "truncated"
                 break
             z = result if board.turn == chess.WHITE else -result
-            samples.append((encode_position(board)[1], move_to_action(move), z))
+            samples.append((encode_position(board)[1], move_to_action(move, board.turn), z))
             board.push(move)
     except Exception:
         status = "truncated"
@@ -129,6 +145,8 @@ def process_chunk(args):
     for text in texts:
         samples, status = game_samples(text)
         stats[status] += 1
+        if status == "termination":
+            stats[TERMINATION_PREFIX + termination_of(text)] += 1
         if samples:
             is_val = val_every > 0 and zlib.crc32(text) % val_every == 0
             (val if is_val else train).extend(samples)
@@ -239,7 +257,10 @@ def prepare(paths, out_dir: str, workers: int = None, shard_size: int = 1_000_00
         "train_games": stats["train_games"], "val_games": stats["val_games"],
         "train_positions": int(sum(writer.sizes)), "val_positions": int(len(val[0])),
         "train_shards": writer.names, "shard_sizes": writer.sizes,
-        "rejected": {k: stats[k] for k in ("no_result", "unreadable", "empty")},
+        "encoding_version": ENCODING_VERSION,
+        "rejected": {k: stats[k] for k in ("no_result", "termination", "unreadable", "empty")},
+        "rejected_terminations": {k[len(TERMINATION_PREFIX):]: v for k, v in sorted(stats.items())
+                                  if k.startswith(TERMINATION_PREFIX)},
         "truncated_games": stats["truncated"],
         "val_every": val_every, "max_games": max_games,
         "seconds": round(time.monotonic() - t0, 1),
@@ -269,6 +290,8 @@ def main():
     print(f"Positions : train {meta['train_positions']:,} en {len(meta['train_shards'])} shards, "
           f"val {meta['val_positions']:,}".replace(",", " "))
     print(f"Rejetées : {meta['rejected']} | coupées (coup illisible) : {meta['truncated_games']}")
+    if meta["rejected_terminations"]:
+        print(f"Terminations exclues : {meta['rejected_terminations']}")
     print(f"Durée : {format_duration(meta['seconds'])} -> {args.out}")
 
 

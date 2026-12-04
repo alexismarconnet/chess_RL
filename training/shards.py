@@ -15,6 +15,15 @@ import numpy as np
 FIELDS = ("compact", "action", "z")
 META_FILE = "meta.json"
 
+# Parties exclues du supervisé : leur résultat ne reflète pas la position (perte au temps, partie abandonnée
+# sans jouer, infraction). « Normal », « Insufficient material » ou en-tête absent : partie gardée.
+EXCLUDED_TERMINATIONS = {"Time forfeit", "Abandoned", "Rules infraction"}
+
+
+def excluded_termination(headers) -> bool:
+    """La partie (en-têtes PGN) doit-elle être exclue à cause de sa terminaison ?"""
+    return headers.get("Termination", "Normal") in EXCLUDED_TERMINATIONS
+
 
 def shard_paths(directory: str, name: str) -> dict:
     return {field: os.path.join(directory, f"{name}.{field}.npy") for field in FIELDS}

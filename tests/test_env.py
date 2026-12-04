@@ -21,9 +21,11 @@ def test_legal_mask():
     assert np.sum(mask) == 20  # 20 coups légaux au départ
 
 
-def test_board_encoder_turn_channel():
-    tensor = board_to_tensor(chess.Board())
-    assert np.all(tensor[12] == 1.0)
+def test_board_encoder_color_channel():
+    assert np.all(board_to_tensor(chess.Board())[12] == 0.0)          # Blancs au trait
+    board = chess.Board()
+    board.push_uci("e2e4")
+    assert np.all(board_to_tensor(board)[12] == 1.0)                  # Noirs au trait
 
 
 def test_environment_step():

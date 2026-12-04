@@ -10,12 +10,14 @@ import torch
 import torch.optim as optim
 import chess
 import chess.pgn
-from models import ChessNet, save_weights, load_weights, infer_arch, read_state_dict
-from environment.board_encoder import NUM_ACTIONS, board_to_tensor, move_to_action
+from models import ChessNet, save_weights, load_weights, infer_arch, param_groups, read_state_dict
+from environment.board_encoder import ENCODING_VERSION, NUM_ACTIONS, board_to_tensor, move_to_action
 from engine.gpu import decode_compact_torch
 from engine.progress import Progress, format_duration
 from training.losses import compute_losses, policy_top1_accuracy
-from training.shards import load_shard, read_meta
+from training.evaluation import evaluate_positions, fixed_subset, legal_actions, symmetry, train_subset
+from training.run_metrics import RunRecorder
+from training.shards import excluded_termination, load_shard, read_meta
 
 DEFAULT_MODEL_PATH = "saved_models/chess_agent.pt"
 DEFAULT_PGN_PATH = "data/games.pgn"
@@ -37,17 +39,18 @@ def iter_games(pgn_path: str, max_games: int = None):
 def game_positions(game):
     """
     Produit (état, indice du coup joué, z) pour chaque position de la partie.
-    Les parties sans résultat définitif ("*", etc.) sont ignorées. z est vu du joueur au trait.
+    Les parties sans résultat définitif ("*", etc.) et celles dont la terminaison fausse le résultat
+    (perte au temps... : training/shards.py) sont ignorées. z est vu du joueur au trait.
     """
     result = VALID_RESULTS.get(game.headers.get("Result", "*"))
-    if result is None:
+    if result is None or excluded_termination(game.headers):
         return
     board = game.board()
     for move in game.mainline_moves():
         if move not in board.legal_moves:
             return
         z = result if board.turn == chess.WHITE else -result
-        yield board_to_tensor(board), move_to_action(move), z
+        yield board_to_tensor(board), move_to_action(move, board.turn), z
         board.push(move)
 
 
@@ -150,25 +153,33 @@ def batch_tensors(compact, action, z, device):
     return states, pi, zt
 
 
-@torch.no_grad()
-def evaluate_shard(net, val, batch_size, device, amp: bool):
-    net.eval()
-    tot_p = tot_v = tot_acc = 0.0
-    n = len(val[0])
-    for i in range(0, n, batch_size):
-        states, pi, z = batch_tensors(*(arr[i:i + batch_size] for arr in val), device)
-        with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
-            policy_loss, value_loss, logits = compute_losses(net, states, pi, z)
-        k = len(z)
-        tot_p += policy_loss.item() * k
-        tot_v += value_loss.item() * k
-        tot_acc += policy_top1_accuracy(logits.float(), pi) * k
-    net.train()
-    return tot_p / max(1, n), tot_v / max(1, n), tot_acc / max(1, n)
-
-
 def ckpt_path_for(save_path: str) -> str:
     return os.path.splitext(save_path)[0] + ".ckpt"
+
+
+SYMMETRY_POSITIONS = 5000
+
+
+def report_dir_for(args) -> str:
+    """Dossier du rapport de la run : <report_dir>/<nom du fichier de --save_path sans extension>."""
+    return os.path.join(args.report_dir, os.path.splitext(os.path.basename(args.save_path))[0])
+
+
+def best_path_for(save_path: str) -> str:
+    """Poids du meilleur modèle (plus faible perte de validation P + V)."""
+    return os.path.splitext(save_path)[0] + "_best.pt"
+
+
+def overfitting(v_history, patience: int = 2) -> bool:
+    """
+    `v_history` : [(perte V d'entraînement, perte V de validation)] à chaque sauvegarde.
+    Vrai si, sur les `patience` dernières sauvegardes, la perte V de validation a monté à chaque fois
+    pendant que celle d'entraînement baissait.
+    """
+    if len(v_history) < patience + 1:
+        return False
+    recent = v_history[-(patience + 1):]
+    return all(b[1] > a[1] and b[0] < a[0] for a, b in zip(recent, recent[1:]))
 
 
 def _clear_line():
@@ -202,8 +213,20 @@ def train_from_shards(args):
         args.epochs = 2
     if args.batch_size is None:
         args.batch_size = 1024
+    if args.max_val_positions is None:
+        args.max_val_positions = 200_000
+    report_dir = report_dir_for(args)
+    metrics_file = os.path.join(report_dir, "metrics.jsonl")
+    if ckpt is None and os.path.exists(metrics_file):
+        print(f"Erreur : le rapport '{report_dir}' existe déjà (run précédente du même nom). Déplacez-le, ou "
+              f"choisissez un autre --save_path ou --report_dir.")
+        return None
 
     meta = read_meta(args.data_dir)
+    if meta.get("encoding_version") != ENCODING_VERSION:
+        print(f"Erreur : shards de '{args.data_dir}' préparés avec l'encodage v{meta.get('encoding_version', 1)}, "
+              f"ce code utilise le v{ENCODING_VERSION}. Reconvertissez-les avec tools/prepare_supervised.py.")
+        return None
     if not meta["train_shards"]:
         print(f"Erreur : aucun shard d'entraînement dans '{args.data_dir}'.")
         return None
@@ -218,7 +241,7 @@ def train_from_shards(args):
     net = ChessNet(num_blocks=args.blocks, hidden_dim=args.channels).to(device)
     if args.init_from:
         load_weights(net, args.init_from, device=device)
-    optimizer = optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
+    optimizer = optim.AdamW(param_groups(net, 1e-4), lr=args.lr)
     scaler = torch.amp.GradScaler(device.type, enabled=amp)
 
     stream = ShardStream(args.data_dir, meta, args.mix_shards, args.batch_size, args.seed)
@@ -230,13 +253,24 @@ def train_from_shards(args):
         scaler.load_state_dict(ckpt["scaler"])
         step, position = ckpt["step"], tuple(ckpt["position"])
     start_step = step
+    best_path = best_path_for(args.save_path)
+    # Meilleure perte de validation (P + V) et historique des pertes V, pour repérer le sur-apprentissage
+    best_val = ckpt.get("best_val", float("inf")) if ckpt is not None else float("inf")
+    v_history = list(ckpt.get("v_history", [])) if ckpt is not None else []
 
-    # Validation : sous-ensemble fixe du shard "val", copié en RAM
-    val = None
+    # Mesures périodiques : sous-ensembles fixes de la validation et de l'entraînement (mêmes mesures, réseau en
+    # mode évaluation : l'écart entre les deux mesure le sur-apprentissage), avec leurs coups légaux.
+    val = val_legal = train_fixed = train_legal = sym = None
     if meta.get("val_positions", 0) and args.max_val_positions > 0:
-        full = load_shard(args.data_dir, "val")
-        idx = np.sort(np.random.default_rng(0).permutation(len(full[0]))[:args.max_val_positions])
-        val = tuple(np.asarray(arr[idx]) for arr in full)
+        print(f"Préparation des mesures : {min(args.max_val_positions, meta['val_positions']):,} positions de validation "
+              f"et autant d'entraînement (calcul des coups légaux)...".replace(",", " "))
+        val = fixed_subset(load_shard(args.data_dir, "val"), args.max_val_positions, seed=0)
+        val_legal = legal_actions(val[0])
+        train_fixed = train_subset(args.data_dir, meta, args.max_val_positions, seed=0)
+        train_legal = legal_actions(train_fixed[0])
+        sym = val[0][:SYMMETRY_POSITIONS]
+    recorder = RunRecorder(report_dir, net, device)
+    recorder.launch(args, meta, init_from=args.init_from, resumed_step=step, total_steps=total_steps)
 
     os.makedirs("logs", exist_ok=True)
     csv_path = os.path.join("logs", f"supervised_{time.strftime('%Y%m%d_%H%M%S')}.csv")
@@ -252,6 +286,8 @@ def train_from_shards(args):
     print(f"{args.epochs} époque(s), lots de {args.batch_size}, lr {args.lr:g} | {total_steps:,} pas".replace(",", " ")
           + (f" | reprise au pas {step:,}".replace(",", " ") if ckpt is not None else ""))
     print(f"Sauvegardes : '{args.save_path}' et '{ckpt_path}' toutes les {args.save_every_minutes:g} min | log : {csv_path}")
+    print(f"Rapport : {report_dir}/report.md (fin d'entraînement"
+          + (", avec l'Elo contre Stockfish, environ 1 h" if args.strength_eval else "") + ")")
 
     sums = torch.zeros(2, device=device)   # pertes P et V cumulées depuis la dernière sauvegarde (sans synchro GPU)
     n_since = 0
@@ -259,7 +295,7 @@ def train_from_shards(args):
     last_val = None
 
     def epoch_of(pos):
-        return pos[0] + 1
+        return min(pos[0] + 1, args.epochs)      # en fin de run, position = (epochs, 0, 0)
 
     def extra(_):
         elapsed = time.monotonic() - t_launch
@@ -271,16 +307,43 @@ def train_from_shards(args):
         return " | ".join(parts)
 
     def save(final: bool = False):
-        nonlocal n_since, last_val
+        nonlocal n_since, last_val, best_val
         train_p, train_v = (sums / n_since).tolist() if n_since else (float("nan"), float("nan"))
         sums.zero_()
         n_since = 0
-        val_res = evaluate_shard(net, val, args.batch_size, device, amp) if val is not None else (float("nan"),) * 3
-        last_val = val_res
+        recorder.maybe_flush(step, optimizer.param_groups[0]["lr"], args.batch_size, epoch_of(position), force=True)
+        nan3 = (float("nan"),) * 3
         save_weights(net, args.save_path)
+        notes = []
+        if val is not None:
+            res = evaluate_positions(net, *val, val_legal, device, args.batch_size, amp)
+            res_train = evaluate_positions(net, *train_fixed, train_legal, device, args.batch_size, amp)
+            res_sym = symmetry(net, sym, device, args.batch_size, amp)
+            val_res = (res["policy_loss"], res["value_mse"], res["top1"])
+            total_val = val_res[0] + val_res[1]
+            is_best = total_val < best_val
+            if is_best:
+                best_val = total_val
+                save_weights(net, best_path)
+                notes.append(f"meilleur -> {best_path}")
+            v_history.append((train_v, val_res[1]))
+            overfit = overfitting(v_history)
+            if overfit:
+                notes.append("ATTENTION : la perte V de validation remonte alors que celle d'entraînement baisse "
+                             f"(sur-apprentissage de la value ? le meilleur modèle reste dans {best_path})")
+            recorder.log("val", step=step, epoch=epoch_of(position), lr=optimizer.param_groups[0]["lr"],
+                         val=res, train_subset=res_train, symmetry=res_sym, best=is_best, overfitting=overfit)
+            notes.append(f"top-3 {res['top3']:.3f} | R² value {res['value_r2']:.3f} (réf. « toujours 0 » : "
+                         f"{res['value_mse_zero']:.4f}) | coups illégaux {100 * res['illegal_mass']:.2f} % | "
+                         f"écart train/val P {res['policy_loss'] - res_train['policy_loss']:+.4f} "
+                         f"V {res['value_mse'] - res_train['value_mse']:+.4f} | symétrie {res_sym['value_gap_mean']:.4f}")
+        else:
+            val_res = nan3
+        last_val = val_res
         tmp = ckpt_path + ".tmp"
         torch.save({"model": net.state_dict(), "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
                     "step": step, "position": list(position), "total_steps": total_steps,
+                    "best_val": best_val, "v_history": v_history,
                     "config": {k: getattr(args, k) for k in CONFIG_KEYS}}, tmp)
         os.replace(tmp, ckpt_path)
         lr = optimizer.param_groups[0]["lr"]
@@ -291,6 +354,8 @@ def train_from_shards(args):
         print(f"Pas {step:,}/{total_steps:,} | train P {train_p:.4f} V {train_v:.4f} | "
               f"val P {val_res[0]:.4f} V {val_res[1]:.4f} top-1 {val_res[2]:.3f} | lr {lr:.2e} "
               f"--> {'sauvegarde finale' if final else 'sauvegardé'}".replace(",", " "))
+        for note in notes:
+            print(f"  {note}")
 
     net.train()
     last_save = time.monotonic()
@@ -315,13 +380,20 @@ def train_from_shards(args):
                     optimizer.zero_grad(set_to_none=True)
                     scaler.scale(policy_loss + value_loss).backward()
                     scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=1.0)
+                    grad_norm = torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=1.0)
+                    sample = recorder.wants_update_sample(step)
+                    if sample:
+                        recorder.before_update()
                     scaler.step(optimizer)
                     scaler.update()
+                    if sample:
+                        recorder.after_update()
+                    recorder.step(policy_loss, value_loss, grad_norm)
                     sums += torch.stack([policy_loss.detach().float(), value_loss.detach().float()])
                     n_since += 1
                     step += 1
                     position = (epoch, gi, bi + 1)
+                    recorder.maybe_flush(step, optimizer.param_groups[0]["lr"], args.batch_size, epoch + 1)
                     bar(step - start_step)
                     if time.monotonic() - last_save >= args.save_every_minutes * 60:
                         save()
@@ -333,13 +405,25 @@ def train_from_shards(args):
                 last_save = time.monotonic()
     except KeyboardInterrupt:
         interrupted = True
+    except Exception as e:
+        bar.close()
+        recorder.stop(step, f"erreur : {type(e).__name__}: {e}")
+        raise
     bar.close()
     save(final=True)
+    recorder.stop(step, "interrompu (Ctrl+C)" if interrupted else "terminé")
     if interrupted:
         print(f"Interrompu au pas {step:,}/{total_steps:,}. Pour reprendre : "
               f"python train_supervised.py --data_dir {args.data_dir} --save_path {args.save_path} --resume".replace(",", " "))
     else:
         print(f"=== TERMINÉ : {step:,} pas en {format_duration(time.monotonic() - t_launch)} ===".replace(",", " "))
+        if val is not None:
+            from tools.run_report import final_evaluation
+            del val, val_legal, train_fixed, train_legal
+            final_evaluation(recorder.log, args.data_dir, {"final": args.save_path, "best": best_path}, device, amp,
+                             batch_size=args.batch_size, elo=args.strength_eval, seed=args.seed)
+    from tools.run_report import build_report
+    print(f"Rapport : {build_report(report_dir)}")
     return last_val
 
 
@@ -359,7 +443,9 @@ def build_parser():
     parser.add_argument("--shuffle_buffer", type=int, default=50_000, help="PGN : positions accumulées puis mélangées avant d'entraîner.")
     parser.add_argument("--max_games", type=int, default=None, help="PGN : nombre max de parties lues par époque.")
     parser.add_argument("--val_fraction", type=float, default=0.02, help="PGN : fraction des parties réservée à la validation.")
-    parser.add_argument("--max_val_positions", type=int, default=20_000, help="Positions de validation max.")
+    parser.add_argument("--max_val_positions", type=int, default=None,
+                        help="Positions de validation max (défaut : 20 000 en PGN ; 200 000 avec --data_dir, et autant "
+                             "de positions d'entraînement fixes, pour les mesures périodiques).")
     parser.add_argument("--fresh", action="store_true", help="PGN : ignorer le modèle existant et repartir de zéro.")
     parser.add_argument("--seed", type=int, default=0, help="Graine aléatoire.")
     # Mode --data_dir
@@ -372,6 +458,10 @@ def build_parser():
     parser.add_argument("--save_every_minutes", type=float, default=20, help="Shards : intervalle entre deux sauvegardes.")
     parser.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=True, help="Shards : précision mixte (GPU).")
     parser.add_argument("--device", type=str, default=None, help="cuda / cpu (défaut : cuda si disponible).")
+    parser.add_argument("--strength_eval", action=argparse.BooleanOptionalAction, default=True,
+                        help="Shards : en fin d'entraînement, mesurer l'Elo contre Stockfish (environ 1 h).")
+    parser.add_argument("--report_dir", type=str, default="reports",
+                        help="Shards : dossier parent des rapports (le rapport va dans <report_dir>/<nom du modèle>).")
     return parser
 
 
@@ -383,6 +473,7 @@ def train_supervised(argv=None):
     args.save_path = args.save_path or DEFAULT_MODEL_PATH
     args.epochs = args.epochs or 3
     args.batch_size = args.batch_size or 256
+    args.max_val_positions = 20_000 if args.max_val_positions is None else args.max_val_positions
 
     if not os.path.exists(args.pgn_path):
         print(f"Erreur : fichier PGN introuvable à l'emplacement '{args.pgn_path}'.")
@@ -403,7 +494,7 @@ def train_supervised(argv=None):
             print(f"Modèle existant chargé depuis '{args.save_path}'.")
         except RuntimeError as e:
             print(f"Impossible de charger le modèle existant, création d'un nouveau.\n{e}")
-    optimizer = optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
+    optimizer = optim.AdamW(param_groups(net, 1e-4), lr=args.lr)
 
     val_every = round(1 / args.val_fraction) if args.val_fraction > 0 else 0
     val_samples = []

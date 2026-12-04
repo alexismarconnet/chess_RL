@@ -7,6 +7,8 @@ from environment import get_outcome
 from agent import MCTSAgent, RandomAgent
 from engine.mcts import run_sync
 from engine.games import match_game
+from engine.mcts import LEGACY_SEARCH
+from engine.stats import format_elo
 from training.trainer import sync_player, sync_evaluator
 
 DEFAULT_MODEL_PATH = "saved_models/chess_agent.pt"
@@ -114,7 +116,10 @@ def main():
     parser.add_argument("--num_simulations", type=int, default=30, help="Simulations MCTS par coup.")
     parser.add_argument("--max_plies", type=int, default=300, help="Demi-coups max par partie (au-delà : nulle).")
     parser.add_argument("--opening_plies", type=int, default=4,
-                        help="Demi-coups aléatoires d'ouverture, communs à chaque paire de parties (0 = aucun).")
+                        help="Demi-coups aléatoires d'ouverture (nombre pair), communs à chaque paire de parties (0 = aucun).")
+    parser.add_argument("--search_b", choices=["current", "legacy"], default="current",
+                        help="Réglages MCTS de B : actuels, ou ceux d'avant la v2 (c_puct 1.41 fixe, coups non visités "
+                             "à 0, pas de nulle par double répétition) pour mesurer leur effet avec le même réseau.")
     parser.add_argument("--seed", type=int, default=None, help="Graine aléatoire.")
     parser.add_argument("--compile", action="store_true", help="Utiliser torch.compile.")
     parser.add_argument("--workers", type=int, default=None,
@@ -125,6 +130,8 @@ def main():
     parser.add_argument("--reuse_tree", action=argparse.BooleanOptionalAction, default=False,
                         help="Chaque agent réutilise son arbre MCTS d'un coup à l'autre.")
     args = parser.parse_args()
+    if args.opening_plies % 2:
+        parser.error("--opening_plies doit être pair (chaque camp joue autant de coups aléatoires).")
 
     if args.seed is not None:
         random.seed(args.seed)
@@ -140,7 +147,9 @@ def main():
     else:
         if not args.model_b:
             parser.error("--model_b est requis avec --opponent model")
-        agent_b = MCTSAgent(num_simulations=args.num_simulations, temperature=0.0, compile_model=args.compile)
+        search_b = LEGACY_SEARCH if args.search_b == "legacy" else {}
+        agent_b = MCTSAgent(num_simulations=args.num_simulations, temperature=0.0, compile_model=args.compile,
+                            **search_b)
         if not agent_b.load(args.model_b):
             parser.error(f"Modèle B introuvable : {args.model_b}")
 
@@ -160,7 +169,8 @@ def main():
         bar.close()
         if runner is not None:
             runner.close()
-    print(f"\nA : {stats['wins']} V / {stats['draws']} N / {stats['losses']} D | score = {stats['score']:.3f}")
+    print(f"\nA : {stats['wins']} V / {stats['draws']} N / {stats['losses']} D | score = {stats['score']:.3f} | "
+          f"{format_elo(stats['wins'], stats['draws'], stats['losses'])} (95 %)")
 
 
 if __name__ == "__main__":

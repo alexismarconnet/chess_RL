@@ -2,8 +2,9 @@
 Parties de self-play et de match, écrites UNE seule fois sous forme de générateurs
 (utilisées en séquentiel par Trainer.play_self_game / evaluate.play_game, et en parallèle par les workers).
 
-Un « joueur » est une fonction  player(board, temperature, add_noise, root) -> générateur renvoyant
-un SearchResult (engine.mcts) ; voir `scripted_player` pour envelopper un agent quelconque.
+Un « joueur » est une fonction  player(board, temperature, add_noise, root, sims=None, prune=False) -> générateur
+renvoyant un SearchResult (engine.mcts) ; `sims` remplace le nombre de simulations, `prune` élague les cibles pi.
+Les joueurs sans recherche ignorent ces deux options. Voir `scripted_player` pour envelopper un agent quelconque.
 """
 import math
 from collections import deque
@@ -15,7 +16,7 @@ from engine.mcts import SearchResult
 
 def scripted_player(agent):
     """Enveloppe un agent possédant get_action_and_policy (sans demande d'évaluation au moteur)."""
-    def player(board, temperature, add_noise, root):
+    def player(board, temperature, add_noise, root, **_):
         move, policy = agent.get_action_and_policy(board, temperature=temperature, add_noise=add_noise)
         return SearchResult(move, policy, None, 0.0)
         yield  # noqa  (fait de cette fonction un générateur)
@@ -24,7 +25,7 @@ def scripted_player(agent):
 
 def random_player(rng):
     """Joueur uniforme (référence d'évaluation)."""
-    def player(board, temperature, add_noise, root):
+    def player(board, temperature, add_noise, root, **_):
         moves = list(board.legal_moves)
         return SearchResult(rng.choice(moves) if moves else None, None, None, 0.0)
         yield  # noqa
@@ -59,12 +60,29 @@ def compute_targets(history, result: str, final_board: chess.Board, use_material
     return zs
 
 
-def selfplay_game(env: ChessEnvironment, player, rng, max_steps: int = 250, temperature_moves: int = 30,
-                  random_opening=(2, 4), reuse_tree: bool = False, resign=None):
+def opening_length(rng, random_opening) -> int:
+    """
+    Nombre PAIR de demi-coups aléatoires d'ouverture, tiré uniformément dans [min, max] : chaque camp joue
+    autant de coups au hasard, sinon le camp qui en joue un de plus part avec un handicap.
+    """
+    lo, hi = random_opening
+    choices = [k for k in range(lo, hi + 1) if k % 2 == 0]
+    if not choices:
+        raise ValueError(f"random_opening={tuple(random_opening)} ne contient aucun nombre pair de demi-coups.")
+    return choices[0] if len(choices) == 1 else rng.choice(choices)
+
+
+def selfplay_game(env: ChessEnvironment, player, rng, max_steps: int = 400, temperature_moves: int = 30,
+                  random_opening=(2, 4), reuse_tree: bool = False, resign=None, full_fraction: float = 1.0,
+                  fast_simulations: int = None, prune: bool = False):
     """
     Générateur d'une partie de self-play (renvoie un dict, voir la fin).
-    - Ouverture : entre random_opening[0] et random_opening[1] coups légaux aléatoires (non stockés).
-    - Puis recherche avec bruit de Dirichlet ; température 1.0 pendant `temperature_moves` coups, puis 0.
+    - Ouverture : un nombre PAIR (opening_length) de coups légaux aléatoires (non stockés).
+    - Température 1.0 pendant `temperature_moves` coups, puis 0.
+    - Randomisation du nombre de simulations (KataGo) : chaque coup est, avec la probabilité `full_fraction`,
+      une recherche COMPLÈTE (simulations du joueur, bruit de Dirichlet, cibles élaguées si `prune`), seule
+      enregistrée comme position d'entraînement ; sinon une recherche RAPIDE (`fast_simulations`, sans bruit),
+      qui fait avancer la partie sans être enregistrée. full_fraction = 1 : toutes les recherches sont complètes.
     - `reuse_tree` : le sous-arbre du coup joué sert de racine au coup suivant.
     - `resign` : None (jamais d'abandon) ou dict {"threshold": t ou None, "consecutive": k, "control": bool}.
       Un camp abandonne quand la valeur de la racine (de son point de vue) reste sous t pendant k de ses
@@ -76,7 +94,7 @@ def selfplay_game(env: ChessEnvironment, player, rng, max_steps: int = 250, temp
     done = False
     info = {}
 
-    for _ in range(rng.randint(*random_opening)):
+    for _ in range(opening_length(rng, random_opening)):
         legal_moves = env.get_legal_moves()
         if not legal_moves:
             break
@@ -95,11 +113,17 @@ def selfplay_game(env: ChessEnvironment, player, rng, max_steps: int = 250, temp
     while not done and steps < max_steps:
         temperature = 1.0 if steps < temperature_moves else 0.0
         turn = env.board.turn
-        res = yield from player(env.board, temperature, True, root if reuse_tree else None)
+        full = full_fraction >= 1.0 or rng.random() < full_fraction
+        if full:
+            res = yield from player(env.board, temperature, True, root if reuse_tree else None, prune=prune)
+        else:
+            res = yield from player(env.board, temperature, False, root if reuse_tree else None,
+                                    sims=fast_simulations)
         if res.move is None:
             break
 
-        history.append((encode_position(env.board)[1], res.policy, turn))
+        if full:
+            history.append((encode_position(env.board)[1], res.policy, turn))
 
         if resign is not None:
             windows[turn].append(res.root_value)
@@ -124,7 +148,7 @@ def selfplay_game(env: ChessEnvironment, player, rng, max_steps: int = 250, temp
         "states": [h[0] for h in history],      # encodages compacts
         "policies": [h[1] for h in history],
         "zs": zs,
-        "steps": steps,
+        "steps": steps,                         # coups joués (complets et rapides)
         "result": result,
         "resign_w": (w_min[chess.WHITE], w_min[chess.BLACK]),
         "winner": winner_of(result),

@@ -36,7 +36,7 @@ class MCTSNode:
     La racine n'a pas de statistiques propres (elles ne servent à rien).
     """
     __slots__ = ("parent", "index", "move", "is_expanded", "moves", "actions", "priors",
-                 "child_n", "child_w", "children")
+                 "child_n", "child_w", "children", "nn_value")
 
     def __init__(self, parent=None, index: int = -1, move: chess.Move = None):
         self.parent = parent
@@ -49,6 +49,7 @@ class MCTSNode:
         self.child_n = None
         self.child_w = None
         self.children = {}
+        self.nn_value = 0.0     # valeur du réseau pour ce nœud, vue du joueur au trait (sert à la FPU)
 
     @property
     def visit_count(self) -> int:
@@ -75,11 +76,26 @@ class MCTSNode:
 
 @dataclass(frozen=True)
 class SearchConfig:
+    """
+    - c_puct, c_puct_base : coefficient d'exploration croissant (AlphaZero),
+      c = c_puct + log((N + c_puct_base + 1) / c_puct_base), N = visites du nœud.
+    - fpu_reduction : valeur d'un coup jamais visité = Q du nœud - fpu_reduction * sqrt(somme des priors visités)
+      (« first play urgency » réduite, comme Leela) ; réduction 0 à la racine quand le bruit est actif.
+      None : un coup jamais visité vaut 0 (comportement d'origine).
+    - twofold_draw : une position déjà apparue (double répétition) est une nulle dans l'arbre.
+    """
     num_simulations: int = 50
-    c_puct: float = 1.41
+    c_puct: float = 1.25
+    c_puct_base: float = 19652.0
+    fpu_reduction: float = 0.3      # None : Q = 0 pour un coup jamais visité
+    twofold_draw: bool = True
     mcts_batch_size: int = 8
     dirichlet_alpha: float = 0.3
     dirichlet_epsilon: float = 0.25
+
+
+# Réglages de la recherche avant la version 2 (comparaison : evaluate.py --search_b legacy)
+LEGACY_SEARCH = dict(c_puct=1.41, c_puct_base=float("inf"), fpu_reduction=None, twofold_draw=False)
 
 
 @dataclass
@@ -104,18 +120,33 @@ def run_sync(gen, evaluator):
         return stop.value
 
 
-def _select_child(node: MCTSNode, c_puct: float) -> MCTSNode:
+def exploration_coefficient(cfg: SearchConfig, total_visits: int) -> float:
+    """c(N) = c_puct + log((N + c_base + 1) / c_base) : l'exploration croît lentement avec les visites."""
+    if math.isinf(cfg.c_puct_base):
+        return cfg.c_puct
+    return cfg.c_puct + math.log((total_visits + cfg.c_puct_base + 1) / cfg.c_puct_base)
+
+
+def _select_child(node: MCTSNode, cfg: SearchConfig, fpu_reduction) -> MCTSNode:
     """
-    Formule PUCT (AlphaZero) : argmax Q(s,a) + c * P(s,a) * sqrt(sum N) / (1 + N(s,a)), avec Q = 0 si N = 0.
-    Calcul vectorisé, mêmes opérations flottantes et même ordre que la boucle d'origine
-    (premier maximum en cas d'égalité).
+    Formule PUCT : argmax Q(s,a) + c(N) * P(s,a) * sqrt(N + 1) / (1 + N(s,a)), N = somme des visites des enfants.
+    Q d'un coup jamais visité : Q du nœud - fpu_reduction * sqrt(somme des priors des coups visités),
+    Q du nœud = (valeur du réseau + somme des W des enfants) / (1 + N), vue du joueur au trait ;
+    0 si fpu_reduction est None.
+    Premier maximum en cas d'égalité (mêmes opérations que tests/reference_mcts.py).
     """
     n = node.child_n
-    sqrt_sum_visits = math.sqrt(int(n.sum()) + 1)
-    q = np.zeros(len(n), dtype=np.float64)
+    total = int(n.sum())
+    sqrt_sum_visits = math.sqrt(total + 1)
+    c = exploration_coefficient(cfg, total)
     visited = n > 0
-    q[visited] = node.child_w[visited] / n[visited]
-    score = q + c_puct * node.priors * sqrt_sum_visits / (1 + n)
+    if fpu_reduction is None:
+        fpu_value = 0.0
+    else:
+        q_node = (node.nn_value + float(node.child_w.sum())) / (1 + total)
+        fpu_value = q_node - fpu_reduction * math.sqrt(float(node.priors[visited].sum()))
+    q = np.divide(node.child_w, n, out=np.full(len(n), fpu_value, dtype=np.float64), where=visited)
+    score = q + c * node.priors * sqrt_sum_visits / (1 + n)
     i = int(np.argmax(score))
     child = node.children.get(i)
     if child is None:
@@ -123,17 +154,19 @@ def _select_child(node: MCTSNode, c_puct: float) -> MCTSNode:
     return child
 
 
-def _leaf_status(board: chess.Board):
+def _leaf_status(board: chess.Board, twofold_draw: bool = True):
     """
     Une seule génération des coups légaux par feuille. Renvoie (valeur terminale ou None, coups légaux).
     Valeur terminale du point de vue du joueur qui vient de jouer : +1 s'il a maté, 0 pour une nulle.
-    Mêmes règles que environment.chess_env.get_outcome : mat, pat, matériel insuffisant,
-    75 coups / quintuple répétition (automatiques), triple répétition effective, règle des 50 coups.
+    Règles de environment.chess_env.get_outcome (mat, pat, matériel insuffisant, triple répétition,
+    50 coups), plus, si `twofold_draw`, la double répétition : une position déjà apparue est comptée
+    nulle dans l'arbre (comme Leela), ce qui évite les boucles de coups.
     """
     legal = list(board.generate_legal_moves())
     if not legal:
         return (1.0 if board.is_check() else 0.0), legal
-    if board.is_insufficient_material() or board.halfmove_clock >= 100 or board.is_repetition(3):
+    if board.is_insufficient_material() or board.halfmove_clock >= 100 \
+            or board.is_repetition(2 if twofold_draw else 3):
         return 0.0, legal
     return None, legal
 
@@ -157,8 +190,9 @@ def _apply_noise(root: MCTSNode, cfg: SearchConfig, rng):
 
 def _expand(node: MCTSNode, entry, cfg: SearchConfig, add_noise: bool, rng):
     """Développe `node` : priors = softmax des logits légaux (+ Dirichlet éventuel)."""
-    actions, moves, legal_logits, _ = entry
+    actions, moves, legal_logits, value = entry
     node.is_expanded = True
+    node.nn_value = value
     node.moves = moves
     node.actions = actions
     k = len(actions)
@@ -176,14 +210,48 @@ def _expand(node: MCTSNode, entry, cfg: SearchConfig, add_noise: bool, rng):
     node.priors = probs
 
 
+def prune_policy(root: MCTSNode, cfg: SearchConfig) -> np.ndarray:
+    """
+    Visites « utiles » des coups de la racine (élagage des cibles de policy, KataGo) : pour chaque coup autre
+    que le plus visité, on retire les visites dues seulement à l'exploration (bruit de Dirichlet, terme PUCT),
+    en gardant le plus petit nombre n' tel que son score PUCT ne dépasse pas celui du meilleur coup.
+    Un coup réduit à 1 visite ou moins est retiré. Le meilleur coup garde toutes ses visites.
+    """
+    n = root.child_n.astype(np.float64)
+    total = n.sum()
+    if total <= 0:
+        return n
+    best = int(np.argmax(n))
+    c = exploration_coefficient(cfg, int(total))
+    sqrt_total = math.sqrt(total + 1)
+    q = np.zeros(len(n))
+    visited = n > 0
+    q[visited] = root.child_w[visited] / n[visited]
+    best_score = q[best] + c * root.priors[best] * sqrt_total / (1 + n[best])
+    pruned = n.copy()
+    for i in np.flatnonzero(visited):
+        if i == best:
+            continue
+        gap = best_score - q[i]
+        if gap <= 0:
+            continue                       # son score PUCT égale déjà celui du meilleur : rien de superflu
+        needed = math.ceil(c * root.priors[i] * sqrt_total / gap - 1)
+        pruned[i] = min(n[i], max(needed, 0))
+        if pruned[i] <= 1:
+            pruned[i] = 0
+    return pruned
+
+
 def search(board: chess.Board, cfg: SearchConfig, net, add_noise: bool = False, temperature: float = 0.0,
-           rng=np.random, root: MCTSNode = None):
+           rng=np.random, root: MCTSNode = None, num_simulations: int = None, prune: bool = False):
     """
     Générateur de recherche MCTS depuis `board` (non modifié). Voir le docstring du module.
     - `net` : identifiant du réseau, recopié tel quel dans les demandes d'évaluation.
     - `rng` : source d'aléa (bruit de Dirichlet, tirage du coup) ; np.random par défaut.
     - `root` : sous-arbre à réutiliser (racine = position `board`), ou None pour un arbre neuf.
       Les visites déjà présentes comptent dans `num_simulations` (au moins 1 nouvelle simulation).
+    - `num_simulations` : remplace cfg.num_simulations pour cette recherche (recherches rapides du self-play).
+    - `prune` : pi est calculée sur les visites élaguées (prune_policy) ; le coup est choisi sur les visites brutes.
     Renvoie un SearchResult.
     """
     cache = {}  # clé -> (indices des coups légaux, coups, logits légaux, valeur), remis à zéro à chaque coup
@@ -195,7 +263,8 @@ def search(board: chess.Board, cfg: SearchConfig, net, add_noise: bool = False, 
             if key in cache or key in seen:
                 continue
             seen.add(key)
-            action_map = {move_to_action(m): m for m in legal}
+            turn = bool(compact[12])   # coups encodés du point de vue du joueur au trait
+            action_map = {move_to_action(m, turn): m for m in legal}
             actions = np.fromiter(action_map.keys(), dtype=np.int64, count=len(action_map))
             items.append((key, compact, actions))
             meta.append((key, actions, list(action_map.values())))
@@ -215,17 +284,19 @@ def search(board: chess.Board, cfg: SearchConfig, net, add_noise: bool = False, 
         root.move = None
         if add_noise:
             _apply_noise(root, cfg, rng)
-        sims_target = max(1, cfg.num_simulations - int(root.child_n.sum()))
+        sims_target = max(1, (num_simulations or cfg.num_simulations) - int(root.child_n.sum()))
     else:
         root = MCTSNode()
         root_key, root_compact = encode_position(work)
         yield from evaluate([(root_key, root_compact, list(work.generate_legal_moves()))])
         _expand(root, cache[root_key], cfg, add_noise, rng)
-        sims_target = cfg.num_simulations
+        sims_target = num_simulations or cfg.num_simulations
 
     if not root.moves:
         return SearchResult(None, policy, root, 0.0)
 
+    # Racine en self-play (bruit actif) : pas de réduction, pour que le bruit puisse faire explorer
+    root_fpu = 0.0 if (add_noise and cfg.fpu_reduction is not None) else cfg.fpu_reduction
     sims_done = 0
     while sims_done < sims_target:
         target = min(cfg.mcts_batch_size, sims_target - sims_done)
@@ -238,7 +309,7 @@ def search(board: chess.Board, cfg: SearchConfig, net, add_noise: bool = False, 
             node = root
             path = [root]
             while node.is_expanded and node.moves:
-                node = _select_child(node, cfg.c_puct)
+                node = _select_child(node, cfg, root_fpu if node is root else cfg.fpu_reduction)
                 work.push(node.move)
                 path.append(node)
 
@@ -252,7 +323,7 @@ def search(board: chess.Board, cfg: SearchConfig, net, add_noise: bool = False, 
                 n.parent.child_w[n.index] -= VIRTUAL_LOSS
             pending_ids.add(id(node))
 
-            tv, legal = _leaf_status(work)
+            tv, legal = _leaf_status(work, cfg.twofold_draw)
             key = None
             if tv is None:
                 key, compact = encode_position(work)
@@ -284,8 +355,11 @@ def search(board: chess.Board, cfg: SearchConfig, net, add_noise: bool = False, 
 
     # 4. pi, coup choisi, valeur de la racine
     visits = root.child_n.astype(np.float64)
-    policy[root.actions] = visits
-    total = visits.sum()
+    target = prune_policy(root, cfg) if prune else visits
+    if target.sum() <= 0:
+        target = visits
+    policy[root.actions] = target
+    total = target.sum()
     if total > 0:
         policy /= total
 

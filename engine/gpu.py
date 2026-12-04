@@ -16,19 +16,29 @@ def decode_compact_torch(compact, device) -> torch.Tensor:
     (N, 17) int64 (numpy ou tenseur) -> tenseur float32 (N, NUM_PLANES, 8, 8) sur `device`,
     identique à environment.board_encoder.decode_compact. Aucune synchronisation GPU.
     """
+    device = torch.device(device)
     c = torch.as_tensor(compact).to(device, non_blocking=True)
     n = c.shape[0]
     shifts = _SHIFTS_CACHE.get(device)
     if shifts is None:
         shifts = _SHIFTS_CACHE[device] = torch.arange(64, dtype=torch.int64, device=device)
+    black = (c[:, 12] == 0)
+    bits = ((c[:, :12, None] >> shifts) & 1).float()                       # (n, 12, 64), Blancs puis Noirs
+    swapped = torch.cat([bits[:, 6:12], bits[:, 0:6]], dim=1)
     out = torch.empty((n, NUM_PLANES, 64), dtype=torch.float32, device=device)
-    out[:, :12] = ((c[:, :12, None] >> shifts) & 1).float()
-    out[:, 12] = c[:, 12:13].float()
-    out[:, 13] = c[:, 13:14].float() * 0.25
-    out[:, 14] = (shifts[None, :] == c[:, 14:15]).float()        # ep = -1 : aucune case
-    out[:, 15] = (torch.clamp(c[:, 15], max=100).double() / 100.0).float()[:, None]
-    out[:, 16] = c[:, 16:17].float()
-    return out.view(n, NUM_PLANES, 8, 8)
+    out[:, 0:12] = torch.where(black[:, None, None], swapped, bits)
+    out[:, 12] = black.float()[:, None]
+    castle = [((c[:, 13] >> i) & 1) for i in range(4)]                     # petit B, grand B, petit N, grand N
+    for plane, (white_bit, black_bit) in zip(range(13, 17), ((0, 2), (1, 3), (2, 0), (3, 1))):
+        out[:, plane] = torch.where(black, castle[black_bit], castle[white_bit]).float()[:, None]
+    out[:, 17] = (shifts[None, :] == c[:, 14:15]).float()                 # ep = -1 : aucune case
+    out[:, 18] = (torch.clamp(c[:, 15], max=100).double() / 100.0).float()[:, None]
+    out[:, 19] = (c[:, 16:17] >= 1).float()
+    out[:, 20] = (c[:, 16:17] >= 2).float()
+    out[:, 21] = 1.0
+    out = out.view(n, NUM_PLANES, 8, 8)
+    # Noirs au trait : rangées retournées (identique à environment.board_encoder.decode_compact)
+    return torch.where(black[:, None, None, None], out.flip(2), out)
 
 
 class FastInference:
@@ -36,7 +46,7 @@ class FastInference:
     Inférence rapide (mode fp16) d'un ChessNet figé :
     - BatchNorm fusionnées dans les convolutions (moitié moins d'opérations) ;
     - poids en fp16 ;
-    - sur GPU, réseau capturé en CUDA Graphs par taille de lot (lot complété jusqu'à 64, 128, 256...),
+    - sur GPU, réseau capturé en CUDA Graphs par taille de lot (lot complété jusqu'à 32, 64, 128... 2048),
       ce qui remplace ~60 lancements d'opérations par un seul (gros gain sous WSL2).
     Les valeurs diffèrent du réseau fp32 d'origine au niveau de l'arrondi fp16 uniquement.
     """
@@ -57,10 +67,10 @@ class FastInference:
         with torch.no_grad():
             self.conv_in = fold(net.conv_in, net.bn_in)
             self.blocks = [(fold(blk.conv1, blk.bn1), fold(blk.conv2, blk.bn2)) for blk in net.res_blocks]
-            self.policy_conv = fold(net.policy_conv, net.policy_bn)
+            self.policy_conv1 = fold(net.policy_conv1, net.policy_bn1)
             self.value_conv = fold(net.value_conv, net.value_bn)
             lin = lambda m: (m.weight.detach().to(self.device, dtype), m.bias.detach().to(self.device, dtype))  # noqa
-            self.policy_fc = lin(net.policy_fc)
+            self.policy_conv2 = lin(net.policy_conv2)
             self.value_fc1 = lin(net.value_fc1)
             self.value_fc2 = lin(net.value_fc2)
         self.dtype = dtype
@@ -72,8 +82,8 @@ class FastInference:
         for (w1, b1), (w2, b2) in self.blocks:
             y = F.relu(F.conv2d(out, w1, b1, padding=1))
             out = F.relu(F.conv2d(y, w2, b2, padding=1) + out)
-        p = F.relu(F.conv2d(out, *self.policy_conv)).flatten(1)
-        logits = F.linear(p, *self.policy_fc)
+        p = F.relu(F.conv2d(out, *self.policy_conv1, padding=1))
+        logits = F.conv2d(p, *self.policy_conv2).flatten(1)
         v = F.relu(F.conv2d(out, *self.value_conv)).flatten(1)
         v = F.relu(F.linear(v, *self.value_fc1))
         return logits, torch.tanh(F.linear(v, *self.value_fc2))

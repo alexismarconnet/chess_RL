@@ -3,24 +3,25 @@ import numpy as np
 import torch
 import torch.optim as optim
 from environment import ChessEnvironment
-from environment.board_encoder import decode_compact
 from agent.mcts_agent import MCTSAgent
 from engine.mcts import SearchResult, run_sync
 from engine.games import selfplay_game, scripted_player
 from training.replay_buffer import ReplayBuffer
 from training.losses import compute_losses
+from models import param_groups
 
 
 def sync_player(agent):
     """Joueur séquentiel (engine.games) à partir d'un agent : recherche MCTS de l'agent, sinon son API."""
     if isinstance(agent, MCTSAgent):
-        def player(board, temperature, add_noise, root):
-            return agent.search(board, temperature=temperature, add_noise=add_noise, rng=np.random, root=root)
+        def player(board, temperature, add_noise, root, sims=None, prune=False):
+            return agent.search(board, temperature=temperature, add_noise=add_noise, rng=np.random, root=root,
+                                num_simulations=sims, prune=prune)
         return player
     if hasattr(agent, "get_action_and_policy"):
         return scripted_player(agent)
 
-    def player(board, temperature, add_noise, root):
+    def player(board, temperature, add_noise, root, **_):
         return SearchResult(agent.select_action(board), None, None, 0.0)
         yield  # noqa
     return player
@@ -46,13 +47,16 @@ class Trainer:
         """
         self.agent = agent
         self.selfplay_agent = selfplay_agent
-        self.optimizer = optim.AdamW(self.agent.net.parameters(), lr=lr, weight_decay=weight_decay)
+        self.optimizer = optim.AdamW(param_groups(self.agent.net, weight_decay), lr=lr)
 
-    def train_step(self, buffer: ReplayBuffer, batch_size: int = 256, policy_weight: float = 1.0):
+    def train_step(self, buffer: ReplayBuffer, batch_size: int = 256, policy_weight: float = 1.0,
+                   recorder=None, sample_update: bool = False):
         """
         Une mise à jour des poids : policy_weight * perte Policy (cross-entropy vs pi MCTS)
         + perte Value (MSE vs z). policy_weight=0 n'entraîne que la valeur.
         Renvoie (policy_loss, value_loss), ou (0.0, 0.0) si le buffer est trop petit.
+        `recorder` (training.run_metrics.RunRecorder) : reçoit les pertes et la norme du gradient (avant clipping) ;
+        avec `sample_update`, il mesure aussi la taille relative de cette mise à jour des poids.
         """
         if len(buffer) < batch_size:
             return 0.0, 0.0
@@ -66,28 +70,37 @@ class Trainer:
 
         self.optimizer.zero_grad()
         total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=1.0)
+        grad_norm = torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=1.0)
+        if recorder is not None and sample_update:
+            recorder.before_update()
         self.optimizer.step()
+        if recorder is not None:
+            if sample_update:
+                recorder.after_update()
+            recorder.step(policy_loss, value_loss, grad_norm)
 
         net.eval()
         return policy_loss.item(), value_loss.item()
 
-    def play_self_game(self, env: ChessEnvironment, buffer: ReplayBuffer, max_steps: int = 250,
+    def play_self_game(self, env: ChessEnvironment, buffer: ReplayBuffer, max_steps: int = 400,
                        temperature_moves: int = 30, random_opening=(2, 4), reuse_tree: bool = False,
-                       resign=None):
+                       resign=None, full_fraction: float = 1.0, fast_simulations: int = None, prune: bool = False):
         """
         Joue une partie de self-play (en séquentiel) et ajoute ses positions au buffer.
         La logique de la partie est dans engine.games.selfplay_game (partagée avec le moteur parallèle) :
-        ouverture aléatoire, MCTS avec bruit de Dirichlet, température 1.0 pendant `temperature_moves`
-        coups puis 0, cibles z (±1 victoire, 0 nulle, matériel pour les parties coupées si activé).
-        Renvoie (nombre de coups MCTS joués, résultat, nombre de positions ajoutées).
+        ouverture aléatoire de longueur paire, MCTS avec bruit de Dirichlet, température 1.0 pendant
+        `temperature_moves` coups puis 0, recherches complètes / rapides (`full_fraction`), cibles z
+        (±1 victoire, 0 nulle, matériel pour les parties coupées si activé).
+        Renvoie (nombre de coups joués, résultat, nombre de positions ajoutées).
         """
         record = run_sync(selfplay_game(env, sync_player(getattr(self, "selfplay_agent", None) or self.agent),
                                         random, max_steps=max_steps, temperature_moves=temperature_moves,
-                                        random_opening=random_opening, reuse_tree=reuse_tree, resign=resign),
+                                        random_opening=random_opening, reuse_tree=reuse_tree, resign=resign,
+                                        full_fraction=full_fraction, fast_simulations=fast_simulations,
+                                        prune=prune),
                           sync_evaluator)
         for st, pol, z in zip(record["states"], record["policies"], record["zs"]):
-            buffer.push(decode_compact(st), pol, z)
+            buffer.push(st, pol, z)
         return record["steps"], record["result"], len(record["states"])
 
     def reset_policy_head_optimizer_state(self) -> int:

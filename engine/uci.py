@@ -44,7 +44,7 @@ def uci_player(cmd, elo, movetime: float):
     """Joueur (format de engine.games) : coup du moteur UCI avec un temps fixe par coup."""
     limit = chess.engine.Limit(time=movetime)
 
-    def player(board, temperature, add_noise, root):
+    def player(board, temperature, add_noise, root, **_):
         result = get_engine(cmd, elo).play(board, limit)
         return SearchResult(result.move, None, None, 0.0)
         yield  # noqa  (fait de cette fonction un générateur)

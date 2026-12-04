@@ -15,12 +15,16 @@ class MCTSAgent(BaseChessAgent):
     La recherche elle-même est dans engine/mcts.py (partagée avec le moteur parallèle) ;
     cet agent l'exécute avec son propre réseau, un coup à la fois.
     """
-    def __init__(self, num_simulations: int = 50, c_puct: float = 1.41, temperature: float = 1.0,
+    def __init__(self, num_simulations: int = 50, c_puct: float = 1.25, temperature: float = 1.0,
                  dirichlet_alpha: float = 0.3, dirichlet_epsilon: float = 0.25,
-                 mcts_batch_size: int = 8, fp16: bool = False, **kwargs):
+                 mcts_batch_size: int = 8, fp16: bool = False, c_puct_base: float = 19652.0,
+                 fpu_reduction: float = 0.3, twofold_draw: bool = True, **kwargs):
         super().__init__(**kwargs)
         self.num_simulations = num_simulations
         self.c_puct = c_puct
+        self.c_puct_base = c_puct_base
+        self.fpu_reduction = fpu_reduction
+        self.twofold_draw = twofold_draw
         self.temperature = temperature
         self.dirichlet_alpha = dirichlet_alpha
         self.dirichlet_epsilon = dirichlet_epsilon
@@ -28,7 +32,8 @@ class MCTSAgent(BaseChessAgent):
         self.fp16 = fp16
 
     def search_config(self) -> SearchConfig:
-        return SearchConfig(num_simulations=self.num_simulations, c_puct=self.c_puct,
+        return SearchConfig(num_simulations=self.num_simulations, c_puct=self.c_puct, c_puct_base=self.c_puct_base,
+                            fpu_reduction=self.fpu_reduction, twofold_draw=self.twofold_draw,
                             mcts_batch_size=self.mcts_batch_size, dirichlet_alpha=self.dirichlet_alpha,
                             dirichlet_epsilon=self.dirichlet_epsilon)
 
@@ -37,12 +42,12 @@ class MCTSAgent(BaseChessAgent):
         return evaluate_items(self.model, self.device, items, fp16=self.fp16)
 
     def search(self, board: chess.Board, temperature: float = None, add_noise: bool = False,
-               rng=np.random, root: MCTSNode = None):
+               rng=np.random, root: MCTSNode = None, num_simulations: int = None, prune: bool = False):
         """Générateur de recherche (voir engine.mcts.search) avec la configuration de l'agent."""
         if temperature is None:
             temperature = self.temperature
         return search(board, self.search_config(), self, add_noise=add_noise, temperature=temperature,
-                      rng=rng, root=root)
+                      rng=rng, root=root, num_simulations=num_simulations, prune=prune)
 
     def get_action_and_policy(self, board: chess.Board, temperature: float = None, add_noise: bool = False):
         """

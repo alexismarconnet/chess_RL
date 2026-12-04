@@ -23,9 +23,9 @@ from engine.packing import pack_items, unpack_results
 
 
 def mcts_player(net, cfg, rng_np, reuse_tree: bool = True):
-    def player(board, temperature, add_noise, root):
+    def player(board, temperature, add_noise, root, sims=None, prune=False):
         return search(board, cfg, net, add_noise=add_noise, temperature=temperature, rng=rng_np,
-                      root=root if reuse_tree else None)
+                      root=root if reuse_tree else None, num_simulations=sims, prune=prune)
     return player
 
 
@@ -55,7 +55,9 @@ def make_game(spec, rng_py, rng_np):
         player = mcts_player(spec["net"], spec["cfg"], rng_np)
         gen = selfplay_game(env, player, rng_py, max_steps=spec["max_steps"],
                             temperature_moves=spec["temperature_moves"], random_opening=spec["random_opening"],
-                            reuse_tree=spec["reuse_tree"], resign=spec["resign"])
+                            reuse_tree=spec["reuse_tree"], resign=spec["resign"],
+                            full_fraction=spec["full_fraction"], fast_simulations=spec["fast_simulations"],
+                            prune=spec["prune"])
         return gen, compact_record
     if spec["type"] == "match":
         white = make_player(spec["white"], rng_py, rng_np)

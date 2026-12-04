@@ -83,14 +83,15 @@ def test_search_identical_to_reference():
 
 
 def _reference_play_self_game(agent, env, buffer, max_steps, temperature_moves=30, random_opening=(2, 4)):
-    """Copie de l'ancien Trainer.play_self_game (avant le moteur)."""
-    state = env.reset()
+    """Spécification de Trainer.play_self_game (toutes les recherches complètes) : ouverture paire, puis MCTS."""
+    env.reset()
     done, info = False, {}
-    for _ in range(random.randint(*random_opening)):
+    evens = [k for k in range(random_opening[0], random_opening[1] + 1) if k % 2 == 0]
+    for _ in range(evens[0] if len(evens) == 1 else random.choice(evens)):
         legal_moves = env.get_legal_moves()
         if not legal_moves:
             break
-        state, _, done, info = env.step(random.choice(legal_moves))
+        _, _, done, info = env.step(random.choice(legal_moves))
         if done:
             break
     steps, game_history = 0, []
@@ -99,8 +100,8 @@ def _reference_play_self_game(agent, env, buffer, max_steps, temperature_moves=3
         move, policy = agent.get_action_and_policy(env.board, temperature=temperature, add_noise=True)
         if move is None:
             break
-        game_history.append((state, policy, env.board.turn))
-        state, _, done, info = env.step(move)
+        game_history.append((encode_position(env.board)[1], policy, env.board.turn))
+        _, _, done, info = env.step(move)
         steps += 1
     result = info.get("result", "draw") if done else "max_steps"
     winner = chess.WHITE if result == "white_win" else chess.BLACK if result == "black_win" else None
@@ -128,9 +129,8 @@ def test_selfplay_game_identical_to_reference():
         trainer = Trainer(MCTSAgent(model=net, device="cpu", num_simulations=12))
         out_new = trainer.play_self_game(ChessEnvironment(use_material_rewards=True), new_buf, max_steps=40)
         assert out_ref == out_new
-        for a, b in zip(ref_buf.buffer, new_buf.buffer):
-            assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
-            assert np.array_equal(a[2], b[2]) and a[3] == b[3]
+        for field in ("compacts", "pi_idx", "pi_prob", "zs"):
+            assert np.array_equal(getattr(ref_buf, field), getattr(new_buf, field))
 
 
 def test_match_identical_to_reference():
@@ -163,7 +163,7 @@ def test_match_identical_to_reference():
     played = []
 
     def recording(player):
-        def p(board, temperature, add_noise, root):
+        def p(board, temperature, add_noise, root, **_):
             res = yield from player(board, temperature, add_noise, root)
             played.append(res.move)
             return res
@@ -175,7 +175,10 @@ def test_match_identical_to_reference():
 
 
 def test_leaf_status_matches_get_outcome():
-    """La détection de fin de partie du MCTS (une seule génération de coups) = get_outcome."""
+    """
+    Détection de fin de partie du MCTS (une seule génération de coups) = get_outcome, plus,
+    par défaut, la double répétition comptée nulle (twofold_draw=False : exactement get_outcome).
+    """
     from engine.mcts import _leaf_status
     from environment import get_outcome
     boards = random_boards(80, seed=5, max_plies=300) + [chess.Board(f) for f in (
@@ -185,15 +188,25 @@ def test_leaf_status_matches_get_outcome():
     for m in ["g1f3", "g8f6", "f3g1", "f6g8"] * 2:
         b.push_uci(m)
     boards.append(b)
-    seen_terminal = 0
+    b2 = chess.Board()
+    for m in ["g1f3", "g8f6", "f3g1", "f6g8"]:
+        b2.push_uci(m)
+    boards.append(b2)                                     # double répétition seulement
+    seen_terminal = seen_twofold = 0
     for board in boards:
         outcome = get_outcome(board)
-        tv, legal = _leaf_status(board)
         expected = None if outcome is None else (0.0 if outcome.winner is None else
                                                  (1.0 if outcome.winner != board.turn else -1.0))
+        tv, legal = _leaf_status(board, twofold_draw=False)
         assert tv == expected and legal == list(board.legal_moves)
+        tv2, _ = _leaf_status(board)
+        if expected is None and board.is_repetition(2):
+            assert tv2 == 0.0
+            seen_twofold += 1
+        else:
+            assert tv2 == expected
         seen_terminal += outcome is not None
-    assert seen_terminal >= 3
+    assert seen_terminal >= 3 and seen_twofold >= 1
 
 
 # ----------------------------------------------------------------------------
@@ -222,7 +235,7 @@ def test_resign_targets_and_calibrator():
     from engine.mcts import SearchResult, run_sync
     from engine.resign import ResignCalibrator
 
-    def losing_white(board, temperature, add_noise, root):   # les Blancs se croient perdus
+    def losing_white(board, temperature, add_noise, root, **_):   # les Blancs se croient perdus
         move = next(iter(board.legal_moves))
         pol = np.zeros(4672, dtype=np.float32)
         return SearchResult(move, pol, None, -0.99 if board.turn == chess.WHITE else 0.99)

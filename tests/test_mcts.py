@@ -11,7 +11,7 @@ PAWN_VALUES = [1, 3, 3, 5, 9, 0]
 class MaterialOracle(nn.Module):
     """
     Faux réseau : policy uniforme (logits nuls) et valeur = tanh(0.3 * matériel)
-    du point de vue du joueur au trait (canal 12 = 1 si les Blancs ont le trait).
+    du point de vue du joueur au trait (plans 0-5 : mes pièces, 6-11 : pièces adverses).
     """
     def __init__(self, value_scale: float = 0.3):
         super().__init__()
@@ -21,10 +21,9 @@ class MaterialOracle(nn.Module):
         x_np = x.detach().cpu().numpy()
         values = []
         for t in x_np:
-            white = sum(PAWN_VALUES[i] * t[i].sum() for i in range(6))
-            black = sum(PAWN_VALUES[i] * t[6 + i].sum() for i in range(6))
-            stm = 1.0 if t[12, 0, 0] > 0.5 else -1.0
-            values.append(np.tanh(self.value_scale * (white - black) * stm))
+            mine = sum(PAWN_VALUES[i] * t[i].sum() for i in range(6))
+            theirs = sum(PAWN_VALUES[i] * t[6 + i].sum() for i in range(6))
+            values.append(np.tanh(self.value_scale * (mine - theirs)))
         logits = torch.zeros(len(x_np), NUM_ACTIONS)
         return logits, torch.tensor(np.array(values), dtype=torch.float32).unsqueeze(1)
 
@@ -35,8 +34,8 @@ class ZeroOracle(nn.Module):
         return torch.zeros(x.shape[0], NUM_ACTIONS), torch.zeros(x.shape[0], 1)
 
 
-def make_agent(model, sims):
-    return MCTSAgent(model=model, device="cpu", num_simulations=sims, temperature=0.0)
+def make_agent(model, sims, **kwargs):
+    return MCTSAgent(model=model, device="cpu", num_simulations=sims, temperature=0.0, **kwargs)
 
 
 def test_mcts_captures_hanging_queen():
@@ -45,7 +44,7 @@ def test_mcts_captures_hanging_queen():
     np.random.seed(0)
     move, policy = make_agent(MaterialOracle(), 200).get_action_and_policy(board, temperature=0.0)
     assert move == chess.Move.from_uci("e4d5")
-    assert policy[move_to_action(move)] == policy.max()
+    assert policy[move_to_action(move, board.turn)] == policy.max()
 
 
 def test_mcts_finds_mate_in_one():
@@ -62,9 +61,9 @@ def test_mcts_black_side_sign():
 
 
 def test_mcts_batches_explore_distinct_leaves():
-    # A2 : avec virtual loss, 40 simulations par lots de 8 couvrent les 20 coups initiaux
+    # A2 : avec virtual loss (et sans FPU réduite), 40 simulations par lots de 8 couvrent les 20 coups initiaux
     board = chess.Board()
-    agent = make_agent(ZeroOracle(), 40)
+    agent = make_agent(ZeroOracle(), 40, fpu_reduction=0.0)
     _, policy = agent.get_action_and_policy(board, temperature=0.0)
     assert np.count_nonzero(policy) == 20
     assert np.isclose(policy.sum(), 1.0)
@@ -87,3 +86,43 @@ def test_mcts_no_legal_moves():
     assert move is None
     assert policy.sum() == 0
 
+
+
+def test_exploration_coefficient_grows_with_visits():
+    from engine.mcts import SearchConfig, exploration_coefficient, LEGACY_SEARCH
+    cfg = SearchConfig()
+    assert abs(exploration_coefficient(cfg, 0) - cfg.c_puct) < 1e-3
+    assert exploration_coefficient(cfg, 20000) > exploration_coefficient(cfg, 800) > cfg.c_puct
+    legacy = SearchConfig(**LEGACY_SEARCH)
+    assert exploration_coefficient(legacy, 10 ** 6) == 1.41
+
+
+def test_fpu_reduction_in_a_losing_position():
+    """
+    Position perdante (valeur du réseau -0.8) : le coup principal, déjà visité, vaut -0.7.
+    Ancien comportement (fpu None) : un coup jamais visité vaut 0 et passe devant (la recherche se disperse) ;
+    avec la FPU réduite, il vaut Q du nœud - 0.3 * sqrt(0.9) et le coup principal est approfondi.
+    """
+    from engine.mcts import MCTSNode, SearchConfig, _select_child
+    node = MCTSNode()
+    node.is_expanded = True
+    node.nn_value = -0.8
+    node.moves = [chess.Move.from_uci(u) for u in ("e2e4", "a2a3", "h2h3")]
+    node.priors = np.array([0.9, 0.05, 0.05])
+    node.child_n = np.array([10, 0, 0])
+    node.child_w = np.array([-7.0, 0.0, 0.0])
+    cfg = SearchConfig()
+    assert _select_child(node, cfg, None).move.uci() == "a2a3"
+    assert _select_child(node, cfg, 0.3).move.uci() == "e2e4"
+
+
+def test_twofold_repetition_is_a_draw_in_the_tree():
+    """Blancs nettement gagnants : avec la double répétition nulle, la recherche évite de répéter la position."""
+    board = chess.Board("6k1/8/8/8/8/8/8/1Q4K1 w - - 0 1")
+    for uci in ["g1h2", "g8h8", "h2g1", "h8g8"]:
+        board.push_uci(uci)
+    agent = make_agent(MaterialOracle(), 300)
+    move, _ = agent.get_action_and_policy(board, temperature=0.0)
+    after = board.copy()
+    after.push(move)
+    assert not after.is_repetition(2)

@@ -206,11 +206,13 @@ class ParallelRunner:
 # ----------------------------------------------------------------------
 # Description des parties (specs) envoyées aux workers
 # ----------------------------------------------------------------------
-def selfplay_spec(net: str, cfg, max_steps: int = 250, temperature_moves: int = 30, random_opening=(2, 4),
-                  use_material: bool = False, reuse_tree: bool = False, resign=None) -> dict:
+def selfplay_spec(net: str, cfg, max_steps: int = 400, temperature_moves: int = 30, random_opening=(2, 4),
+                  use_material: bool = False, reuse_tree: bool = False, resign=None, full_fraction: float = 1.0,
+                  fast_simulations: int = None, prune: bool = False) -> dict:
     return {"type": "selfplay", "net": net, "cfg": cfg, "max_steps": max_steps,
             "temperature_moves": temperature_moves, "random_opening": tuple(random_opening),
-            "use_material": use_material, "reuse_tree": reuse_tree, "resign": resign}
+            "use_material": use_material, "reuse_tree": reuse_tree, "resign": resign,
+            "full_fraction": full_fraction, "fast_simulations": fast_simulations, "prune": prune}
 
 
 def mcts_player_spec(net: str, cfg, reuse_tree: bool = True) -> dict:
