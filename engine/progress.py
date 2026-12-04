@@ -29,14 +29,16 @@ def format_duration(seconds: float) -> str:
 
 
 class Progress:
-    def __init__(self, label: str, total: int, extra=None, stream=None, interval: float = None):
+    def __init__(self, label: str, total: int, extra=None, stream=None, interval: float = None, unit: str = "parties"):
         """
         - `extra(done)` : texte optionnel ajouté en fin de ligne (ex : avancement du run complet).
+        - `unit` : ce que compte `done` (« parties », « Mo », « pas »...).
         - `interval` : délai minimal entre deux affichages (défaut : 0,5 s en terminal, 30 s sinon).
         """
         self.label = label
         self.total = max(1, total)
         self.extra = extra
+        self.unit = unit
         self.stream = stream if stream is not None else sys.stdout
         try:
             self.tty = self.stream.isatty()
@@ -52,7 +54,7 @@ class Progress:
     def line(self) -> str:
         elapsed = time.monotonic() - self.start
         filled = round(BAR_WIDTH * self.done / self.total)
-        parts = [f"{self.label}  [{'█' * filled}{'░' * (BAR_WIDTH - filled)}]  {self.done}/{self.total} parties",
+        parts = [f"{self.label}  [{'█' * filled}{'░' * (BAR_WIDTH - filled)}]  {self.done}/{self.total} {self.unit}",
                  format_duration(elapsed)]
         if self.evals:
             parts.append(f"{self.evals:,} éval. ({self.evals / max(elapsed, 1e-9):,.0f}/s)".replace(",", " "))

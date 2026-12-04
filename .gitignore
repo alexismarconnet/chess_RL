@@ -41,6 +41,9 @@ saved_models/*.ckpt
 data/*.pkl
 data/*.json
 data/*.pgn
+data/*.zip
+data/*:Zone.Identifier
+data/shards/
 
 # Logs
 logs/

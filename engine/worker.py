@@ -18,6 +18,7 @@ import numpy as np
 from environment.chess_env import ChessEnvironment
 from engine.mcts import search
 from engine.games import selfplay_game, match_game, random_player
+from engine.uci import uci_player, close_engines
 from engine.packing import pack_items, unpack_results
 
 
@@ -31,6 +32,8 @@ def mcts_player(net, cfg, rng_np, reuse_tree: bool = True):
 def make_player(pspec, rng_py, rng_np):
     if pspec["kind"] == "random":
         return random_player(rng_py)
+    if pspec["kind"] == "uci":
+        return uci_player(pspec["cmd"], pspec["elo"], pspec["movetime"])
     return mcts_player(pspec["net"], pspec["cfg"], rng_np, pspec.get("reuse_tree", True))
 
 
@@ -65,6 +68,15 @@ def make_game(spec, rng_py, rng_np):
 
 def main():
     conn = Client(sys.argv[1], family="AF_UNIX", authkey=bytes.fromhex(os.environ["CHESS_RL_AUTHKEY"]))
+    try:
+        serve(conn)
+    finally:
+        close_engines()   # moteurs UCI éventuels (evaluate_elo.py)
+        conn.close()
+
+
+def serve(conn):
+    """Boucle de service : une réponse au serveur pour chaque message reçu, jusqu'à "stop"."""
     init = conn.recv()
     rng_py = random.Random(init["seed"])
     rng_np = np.random.RandomState(init["seed"] % (2 ** 32))
@@ -111,7 +123,6 @@ def main():
         except Exception:
             conn.send({"error": traceback.format_exc()})
             break
-    conn.close()
 
 
 if __name__ == "__main__":

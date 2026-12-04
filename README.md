@@ -31,7 +31,9 @@ chess_RL/
 │   ├── worker.py              # Processus worker : fait avancer des dizaines de parties à la fois
 │   ├── gpu.py                 # Inférence rapide : BatchNorm fusionnées, fp16, CUDA Graphs
 │   ├── packing.py             # Format compact des demandes d'évaluation
-│   └── resign.py              # Calibration du seuil d'abandon
+│   ├── resign.py              # Calibration du seuil d'abandon
+│   ├── progress.py            # Barre de progression
+│   └── uci.py                 # Adversaire UCI (Stockfish) pour evaluate_elo.py
 ├── environment/
 │   ├── chess_env.py           # Environnement (règles, fins de partie, récompenses)
 │   └── board_encoder.py       # Tenseur (17, 8, 8), espace d'actions (4288), NUM_PLANES / NUM_ACTIONS
@@ -40,10 +42,12 @@ chess_RL/
 ├── training/
 │   ├── trainer.py             # Self-play et pas de gradient
 │   ├── losses.py              # Pertes Policy/Value partagées (RL et supervisé)
+│   ├── shards.py              # Format des shards de positions (supervisé à grande échelle)
 │   └── replay_buffer.py       # Replay buffer compact (pi creux, états float16)
 ├── tools/
 │   ├── board_view.py          # Échiquier Tkinter commun (dessin, clics, choix de promotion)
 │   ├── bench_selfplay.py      # Benchmark du self-play (séquentiel / parallèle)
+│   ├── prepare_supervised.py  # PGN / zip de PGN -> shards pour train_supervised.py --data_dir
 │   └── play_gui.py            # Humain contre humain
 ├── tests/                     # Tests pytest
 ├── assets/pieces/             # Images PNG des pièces
@@ -51,8 +55,9 @@ chess_RL/
 ├── saved_models/              # Poids (.pt) et checkpoints complets (.ckpt), non versionnés
 ├── logs/                      # Journaux CSV d'entraînement, non versionnés
 ├── train.py                   # Entraînement RL (self-play)
-├── train_supervised.py        # Pré-entraînement supervisé à partir de PGN
+├── train_supervised.py        # Pré-entraînement supervisé (PGN, ou shards avec --data_dir)
 ├── evaluate.py                # Matchs d'évaluation
+├── evaluate_elo.py            # Estimation de l'Elo contre Stockfish bridé
 ├── play_agent.py              # Humain contre IA
 ├── play.py                    # Alias de play_agent.py
 ├── pytest.ini
@@ -179,12 +184,62 @@ python train_supervised.py --pgn_path data/games.pgn --epochs 3 --batch_size 256
   ```
 - **Pourquoi ces réglages ?** Lancé avec un lr de 1e-3, en entraînant la policy dès les deux premières parties, le RL dégrade le modèle supervisé (score d'environ 0.15 contre lui sur un run de 950 parties). La policy apprend par cœur les quelques parties disponibles et perd ce qu'elle avait appris des parties humaines. Le modèle dégradé produit ensuite lui-même ses données. Le lr de 1e-4 et le gating (avec contrôle contre l'ancre) évitent cette spirale. La phase « valeur seule » reste disponible (`--value_only_iterations`), mais elle n'a pas aidé dans le run du 27/11 (score d'environ 0.30 contre le supervisé) : le préréglage `finetune` ne l'utilise pas. Une amélioration réelle par rapport au supervisé demande en revanche beaucoup de parties (des milliers).
 
+### Supervisé à grande échelle (Lichess Elite Database)
+Pour des centaines de milliers de parties, le mode PGN ci-dessus est trop lent : il relit et réencode tout le PGN à chaque époque, dans un seul processus. On convertit donc les parties **une fois** en shards binaires, puis on entraîne à partir d'eux.
+
+1. Télécharger des mois de la [Lichess Elite Database](https://database.nikonoel.fr/) dans `data/` : ce sont des fichiers `lichess_elite_AAAA-MM.zip`, qu'il est inutile de décompresser.
+2. Préparer les shards, sur plusieurs cœurs. Pour 3 mois, soit environ 850 000 parties et 77 M positions, il faut environ 10 Go et une demi-heure :
+   ```bash
+   python -m tools.prepare_supervised data/lichess_elite_*.zip --out data/shards/elite
+   ```
+   - Toutes les parties terminées sont gardées, sans filtre de niveau.
+   - Une partie sur 50 va en validation (`--val_every`).
+   - `meta.json` récapitule les parties et positions gardées et rejetées.
+   - *Options* : `--workers`, `--shard_size` (1 M positions), `--val_every` (50), `--max_games` (pour un essai), `--overwrite`.
+3. Entraîner un **nouveau** modèle :
+   ```bash
+   python train_supervised.py --data_dir data/shards/elite --save_path saved_models/supervised_elite.pt 2>&1 | tee logs/supervised_elite_console.txt
+   ```
+   - Le réseau fait 8 blocs × 128 canaux (`--blocks`, `--channels`), le même format que le RL. Il part de zéro, ou de `--init_from`.
+   - Lots de 1024, 2 époques, lr maximal de 1e-3 avec montée sur `--warmup_steps` (1000) puis décroissance cosinus.
+   - Précision mixte fp16 sur GPU (`--no-fp16` pour la désactiver). Les positions sont décodées sur le GPU.
+   - Seuls `--mix_shards` shards (4) sont en RAM à la fois. Leurs positions sont mélangées entre elles, et l'ordre est déterministe pour une graine donnée.
+   - **Toutes les `--save_every_minutes` (20)** : validation (pertes et précision top-1), puis écriture du `.pt`, du `.ckpt` (poids, optimiseur, position dans les données) et d'une ligne du CSV `logs/supervised_*.csv`.
+   - **Arrêt et reprise** : Ctrl+C sauvegarde avant de quitter. On reprend exactement au même endroit avec :
+     ```bash
+     python train_supervised.py --data_dir data/shards/elite --save_path saved_models/supervised_elite.pt --resume
+     ```
+     Sans `--resume`, un `--save_path` existant est refusé : un modèle existant n'est jamais écrasé. `--resume` sans `.ckpt` est une erreur.
+   - Le GPU doit être libre : ne pas lancer cet entraînement en même temps qu'un run RL.
+4. Mesurer le résultat, puis affiner par RL :
+   ```bash
+   python evaluate.py --model_a saved_models/supervised_elite.pt --opponent model --model_b saved_models/supervised.pt --games 200 --num_simulations 200
+   python evaluate_elo.py --model saved_models/supervised_elite.pt --levels 1320,1500,1700
+   python train.py --preset finetune --init_from saved_models/supervised_elite.pt --save_path saved_models/rl_elite.pt
+   ```
+
 ### Évaluation
 ```bash
 python evaluate.py --model_a saved_models/chess_agent.pt --opponent random --games 10
 python evaluate.py --model_a nouveau.pt --opponent model --model_b ancien.pt --games 20
 ```
 Les parties se jouent par paires : chaque paire part d'une même ouverture aléatoire de `--opening_plies` demi-coups (4 par défaut), A ayant les Blancs puis les Noirs. Sans cela, deux agents MCTS déterministes (température 0, sans bruit) rejoueraient toujours les deux mêmes parties. Le score vaut `(victoires + 0.5 × nulles) / parties`. Autres options : `--num_simulations` (30), `--max_plies` (300, au-delà : nulle), `--seed`, `--compile`, `--workers` (parties jouées en parallèle ; 0 = séquentiel), `--parallel_games` (64), `--fp16`/`--no-fp16`, `--reuse_tree` (désactivé par défaut).
+
+
+### Estimer l'Elo
+`evaluate_elo.py` fait jouer le modèle contre **Stockfish bridé** (`UCI_LimitStrength` + `UCI_Elo`) à plusieurs niveaux, puis retient l'Elo qui explique le mieux l'ensemble des résultats (maximum de vraisemblance), avec sa marge à 95 %.
+
+1. Installer un Stockfish récent (le paquet d'Ubuntu 20.04, Stockfish 11, est trop ancien) : télécharger `stockfish-ubuntu-x86-64-avx2.tar` sur [stockfishchess.org/download](https://stockfishchess.org/download/), puis `tar -xf stockfish-ubuntu-x86-64-avx2.tar -C ~`.
+2. Lancer :
+   ```bash
+   python evaluate_elo.py --model saved_models/rl_sup_best.pt --stockfish ~/stockfish/stockfish-ubuntu-x86-64-avx2
+   ```
+*Options* : `--levels` (`1400,1800,2200`), `--games` par niveau (60), `--num_simulations` du bot (200), `--movetime` de Stockfish (0.1 s), `--opening_plies` (4), `--max_plies` (300), `--workers`, `--parallel_games` (64), `--fp16`/`--no-fp16`, `--seed`, `--csv` (`logs/elo_results.csv`).
+
+- Les parties se jouent par paires d'ouvertures (couleurs inversées), toutes en parallèle ; chaque worker pilote ses propres processus Stockfish (1 thread chacun).
+- Le résultat affiche, par niveau, V / N / D, le score et l'Elo qu'il implique, puis l'Elo global : par exemple `Elo estimé : 1640 ± 55 (95 %)`. Il est ajouté à `logs/elo_results.csv` pour suivre les modèles dans le temps.
+- Précision : environ ±70 Elo pour 100 parties autour d'un score de 0.5, ±35 pour 400. Les niveaux les plus utiles sont ceux où le bot marque entre 0.2 et 0.8 ; si tous les scores sont extrêmes, le script propose d'autres niveaux.
+- Limites : l'échelle `UCI_Elo` est un classement entre moteurs (à ±100 près), pas un Elo Lichess ou FIDE. Le résultat dépend de `--num_simulations` et de `--movetime`. Il est surtout fiable pour **comparer des modèles avec les mêmes réglages**. Ne pas le lancer pendant un entraînement (les deux se ralentissent).
 
 ---
 

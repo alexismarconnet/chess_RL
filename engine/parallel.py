@@ -221,6 +221,11 @@ def mcts_player_spec(net: str, cfg, reuse_tree: bool = True) -> dict:
 RANDOM_PLAYER = {"kind": "random"}
 
 
+def uci_player_spec(cmd, elo: int, movetime: float) -> dict:
+    """Moteur UCI (Stockfish) bridé à `elo`, `movetime` secondes par coup ; `cmd` : chemin ou liste d'arguments."""
+    return {"kind": "uci", "cmd": cmd, "elo": elo, "movetime": movetime}
+
+
 def match_spec(white: dict, black: dict, opening=(), max_plies: int = 300, reuse_tree: bool = False) -> dict:
     return {"type": "match", "white": white, "black": black, "opening": list(opening),
             "max_plies": max_plies, "reuse_tree": reuse_tree}
